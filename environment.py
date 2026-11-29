@@ -2249,7 +2249,7 @@ class Environment:
 
         cognitiveAgents = []
         # PPO Agent Parameters
-        numPpoAgents = 0 #self.cfg.AGENTS['ppo'] # Proximal Policy Optimization
+        numPpoAgents = 135 #self.cfg.AGENTS['ppo'] # Proximal Policy Optimization
         ppoTrials = []
         ppoAgentRNG = np.random.default_rng(ppoSeed)
         for ppoAgentI in range(numPpoAgents):
@@ -2276,7 +2276,8 @@ class Environment:
                              entropy_coef=config.get("entropy_coef"),
                              seed=ppoSeed+ppoAgentI, 
                              binSize=self.cfg.BIN_SIZE, 
-                             startingFrequency=startingFrequency)
+                             startingFrequency=startingFrequency,
+                             fullObservation=True)
             cognitiveAgents.append(agent)
             ppoTrials.append({
                 "agent": agent,
@@ -2323,7 +2324,7 @@ class Environment:
             })
 
         # Ablated M-FOS Agent Initialization
-        numAblatedMfosAgents = 135
+        numAblatedMfosAgents = 0
         ablatedMFOSTrials = []
         mfosRNG = np.random.default_rng(mfosSeed)
         for mfosAgentI in range(numAblatedMfosAgents):

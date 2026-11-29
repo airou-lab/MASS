@@ -6,11 +6,11 @@ from Agents.Control.StaticAgent import StaticAgent, StaticType
 
 # USER CONFIGURATION
 FFT_SIZE = 1024
-NUM_ITERATIONS = 500_000
-SEED = 42069
+NUM_ITERATIONS = 1_000_000
+SEED = 42070
 
 OUTPUT_DIR = "./Data/SimulationData"
-OUTPUT_FILE = "simData_4_6_6_0_500kIterations.npz"
+OUTPUT_FILE = "simData_3_4_5_0_1MIterations.npz"
 
 # Frequency range represented by the 1024 bins (MHz).
 STARTING_FREQUENCY = 2400.0
@@ -20,9 +20,9 @@ BIN_SIZE = TOTAL_BANDWIDTH / FFT_SIZE
 
 AGENTS = {
     "static": {
-        "fat": 4,
-        "skinny": 6,
-        "pulsed": 6,
+        "fat": 3,
+        "skinny": 4,
+        "pulsed": 5,
         "rectangular": 0
     }
 }

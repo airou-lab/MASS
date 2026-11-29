@@ -64,13 +64,17 @@ class SpectrumDQN(nn.Module):
         )
 
         # Q-value head
-        self.head = nn.Sequential(
-            nn.Linear(lstm_hidden, 512),
-            nn.ReLU(),
-            nn.Linear(512, 256),
-            nn.ReLU(),
-            nn.Linear(256, q_state_count)
+        self.head = nn.Linear(
+            lstm_hidden,
+            q_state_count
         )
+        # self.head = nn.Sequential(
+        #     nn.Linear(lstm_hidden, 512),
+        #     nn.ReLU(),
+        #     nn.Linear(512, 256),
+        #     nn.ReLU(),
+        #     nn.Linear(256, q_state_count)
+        # )
 
         self._init_weights()
 
@@ -107,10 +111,8 @@ class SpectrumDQN(nn.Module):
                     with torch.no_grad():
                         p[n//4:n//2] = 1.0
 
-        for layer in self.head:
-            if isinstance(layer, nn.Linear):
-                nn.init.orthogonal_(layer.weight)
-                nn.init.zeros_(layer.bias)
+        nn.init.orthogonal_(self.head.weight)
+        nn.init.zeros_(self.head.bias)
 
     def forward(self, pulse_seq_batch, prevAction, observationCenters=None, cpiIndices=None, hidden=None):
         """

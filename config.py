@@ -19,7 +19,7 @@ DATA_CHOICE = "245"
 # DATA_CHOICE = "264"
 # DATA_CHOICE = "u264"
 # DATA
-DATA_CHOICES = ["sim_small", "245"]#, "u245", "264", "u264"]
+DATA_CHOICES = ["sim_500k", "sim_1M", "245", "u245", "264", "u264"]
 
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
@@ -48,7 +48,8 @@ SPECTRUM_FILES = {
     "u245": "./Data/union_spectrum_245ghz.dat",
     "264": "./Data/spectrum_264ghz.dat",
     "u264": "./Data/union_spectrum_264ghz.dat",
-    "sim_small": "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat"
+    "sim_500k": "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat",
+    "sim_1M": "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat"
 }
 
 STORED_STATE_MAP = {
@@ -56,7 +57,8 @@ STORED_STATE_MAP = {
     "./Data/union_spectrum_245ghz.dat": "./Data/union_spectrum_245ghz.npz",
     "./Data/spectrum_264ghz.dat": "./Data/spectrum_264ghz.npz",
     "./Data/union_spectrum_264ghz.dat": "./Data/union_spectrum_264ghz.npz",
-    "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat": "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz"
+    "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat": "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz",
+    "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat": "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz"
 }
 
 # SPECTRUM / SIGNAL PROCESSING
@@ -74,7 +76,8 @@ STARTING_FREQUENCY_MAP = {
     "./Data/union_spectrum_245ghz.npz": 2400,
     "./Data/spectrum_264ghz.npz": 2590,
     "./Data/union_spectrum_264ghz.npz": 2590,
-    "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz": 2400
+    "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz": 2400,
+    "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz": 2400
 }
 
 HOCAE_WINDOW_SIZE = 32
@@ -90,7 +93,7 @@ AGENTS = {
         "rectangular": 0
     },
     "random_start": 0,
-    "saa": 1,
+    "saa": 0,
     "ppo": 0,
     "dqn": 0,
     "mfos": 0,
@@ -110,7 +113,7 @@ PPO = {
 }
 # PPO
 MAPPO = {
-    "agent_count": 2
+    "agent_count": 3
 }
 
 # DQN
@@ -144,8 +147,8 @@ MFOS = {
 # collisionTransmissionTolRatio = 0.033
 
 REWARD = {
-    "collision_ratio": 0.0175,
-    "beta": 0.75,
+    "collision_ratio": 0.025,
+    "beta": 1,
     "transmission_weight": 1.0,
     "collision_weight": None,  # computed dynamically if needed
     "bandwidth_distortion": .4,
