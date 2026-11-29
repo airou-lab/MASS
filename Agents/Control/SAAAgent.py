@@ -2,12 +2,20 @@ from Agents.CognitiveAgent import CognitiveAgent
 import numpy as np
 
 class SAAAgent(CognitiveAgent):
-    def __init__(self, currentAction=None, fftSize=1024, cpiLen=256):
-        super().__init__(currentAction, fftSize, cpiLen)
+    def __init__(self, currentAction=None, fftSize=1024, cpiLen=256, startIndex=0, 
+                 binSize=10.24, startingFrequency=2400, pulsesPerAction=1, fullObservation=False):
+
+        super().__init__(currentAction, fftSize, cpiLen, startIndex=startIndex, binSize=binSize, 
+                         startingFrequency=startingFrequency, pulsesPerAction=pulsesPerAction, 
+                         fullObservation=fullObservation)
         
-    def selectAction(self, state_seq, eval_mode):
-        prevState = state_seq[-1]
-        is_false = ~prevState
+    def selectAction(self, eval_mode, obs_only=False):
+        # Combine all pulse states: a bin is occupied if ANY state marks it occupied.
+        combinedState = np.zeros(1024, dtype=bool)
+        for state in self.lastPulseStates:
+            combinedState |= np.asarray(state, dtype=bool)
+
+        is_false = ~combinedState
         padded = np.concatenate(([0], is_false.view(np.int8), [0]))
         diffs = np.diff(padded)
 
@@ -22,8 +30,23 @@ class SAAAgent(CognitiveAgent):
 
         self.currentAction = int(starts[idx]), int(ends[idx])
     
+    def storeAndUpdate(self, done=False):
+        pass
+
+    def setEvalMode(self):
+        pass
+
+    def setTrainMode(self):
+        pass
+    
     def save(self, path):
         pass
 
     def load(self, path, map_location=None):
+        pass
+    
+    def beginEpisode(self):
+        super().beginEpisode()
+
+    def endEpisode(self):
         pass

@@ -1,39 +1,62 @@
-import torch
-
 # GENERAL EXECUTION SETTINGS
 SIM_MODE = False          # True = synthetic, False = live spectrum
 MULTI_AGENT = True
 EVAL_MODE = False
-RANDOM_START_INDICES = True
+RANDOM_START_INDICES = False
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+DEVICE = "cpu" # "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 42069
 
 CHECKPOINT_DIR = "Agents/Checkpoints"
 LOAD_CHECKPOINTS = False
 
-AUTO_SAVE_LATEST = False
+AUTO_SAVE_LATEST = True
 
+OUTPUT_DIR = "./Output/"
 
-OUTPUT_FILE = "./Output/agent_eval_summary_goodConfigs264MfosMulti.xlsx"
-
-# DATA_CHOICE = "245"
+DATA_CHOICE = "245"
 # DATA_CHOICE = "u245"
-DATA_CHOICE = "264"
+# DATA_CHOICE = "264"
 # DATA_CHOICE = "u264"
+# DATA
+DATA_CHOICES = ["sim_small", "245"]#, "u245", "264", "u264"]
+
+USE_RELATIVE_FREQUENCY_ACTIONS = True
+
+TRAIN_SPLIT = 0.80
+VALIDATION_SPLIT = 0.15
+TEST_SPLIT = 0.15
+EVAL_SPLIT = 0.2
+
+TRAIN_BLOCK_SIZE = 204_800
+SHUFFLE_TRAIN_BLOCKS = True
+
+# Set this to True only if the policy's frequency/action representation
+# is relative to the recording's own frequency range.
+USE_RELATIVE_FREQUENCY_ACTIONS = True
+
+# Existing settings
+SIM_MODE = False
+MULTI_AGENT = True
+EVAL_MODE = False
+
+EXPERIMENT_NAME = "all" + "_" + DATA_CHOICE
+OUTPUT_FILE = "./Output/agent_eval_summary_" + EXPERIMENT_NAME + ".xlsx"
 
 SPECTRUM_FILES = {
     "245": "./Data/spectrum_245ghz.dat",
     "u245": "./Data/union_spectrum_245ghz.dat",
     "264": "./Data/spectrum_264ghz.dat",
-    "u264": "./Data/union_spectrum_264ghz.dat"
+    "u264": "./Data/union_spectrum_264ghz.dat",
+    "sim_small": "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat"
 }
 
 STORED_STATE_MAP = {
     "./Data/spectrum_245ghz.dat": "./Data/spectrum_245ghz.npz",
     "./Data/union_spectrum_245ghz.dat": "./Data/union_spectrum_245ghz.npz",
     "./Data/spectrum_264ghz.dat": "./Data/spectrum_264ghz.npz",
-    "./Data/union_spectrum_264ghz.dat": "./Data/union_spectrum_264ghz.npz"
+    "./Data/union_spectrum_264ghz.dat": "./Data/union_spectrum_264ghz.npz",
+    "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat": "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz"
 }
 
 # SPECTRUM / SIGNAL PROCESSING
@@ -43,12 +66,15 @@ BIN_SIZE = CHANNEL_BANDWIDTH / FFT_SIZE
 
 PRI = 204.8
 CPI_LEN = 256
+TIMESTEP_US = 10.24
+ITERATIONS_PER_PULSE = int(PRI / TIMESTEP_US)
 
 STARTING_FREQUENCY_MAP = {
     "./Data/spectrum_245ghz.npz": 2400,
     "./Data/union_spectrum_245ghz.npz": 2400,
     "./Data/spectrum_264ghz.npz": 2590,
-    "./Data/union_spectrum_264ghz.npz": 2590
+    "./Data/union_spectrum_264ghz.npz": 2590,
+    "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz": 2400
 }
 
 HOCAE_WINDOW_SIZE = 32
@@ -64,12 +90,12 @@ AGENTS = {
         "rectangular": 0
     },
     "random_start": 0,
-    "saa": 0,
+    "saa": 1,
     "ppo": 0,
     "dqn": 0,
     "mfos": 0,
-    "dpg": 0,
-    "ablated_mfos": 3
+    "ablated_mfos": 0,
+    "mappo": 0
 }
 
 # PPO
@@ -81,6 +107,10 @@ PPO = {
     "clip": 0.2,
     "epochs": 10,
     "lr": 2.5e-4
+}
+# PPO
+MAPPO = {
+    "agent_count": 2
 }
 
 # DQN
@@ -114,24 +144,32 @@ MFOS = {
 # collisionTransmissionTolRatio = 0.033
 
 REWARD = {
-    "collision_ratio": 0.033,
+    "collision_ratio": 0.0175,
     "beta": 0.75,
     "transmission_weight": 1.0,
     "collision_weight": None,  # computed dynamically if needed
-    "bandwidth_distortion": 0.5,
-    "center_distortion": 0.5,
-    "deadspace_penalty_scale": 1.0
+    "bandwidth_distortion": .4,
+    "center_distortion": .4,
+    "deadspace_penalty_scale": 15.0
 }
 
 REWARD["collision_weight"] = (
     REWARD["transmission_weight"] / REWARD["collision_ratio"]
 )
 
+LIMIT_OBSERVATION = False
+OBSERVATION_BIN_SIZE = 307
+OBSERVATION_CENTER_COUNT = 4
+if not LIMIT_OBSERVATION:
+    OBSERVATION_BIN_SIZE = FFT_SIZE
+    OBSERVATION_CENTER_COUNT = 1
+
+
 # RUNTIME CONTROL
 ITERATIONS = 300_000
 SPECTRUM_SAMPLE_SIZE = 30_000
+PULSES_PER_ACTION = 1 # Every X pulses, choose new action
 
-EVAL_SPLIT = 0.8
+HEADLESS = False  # True = save plots; False = display plots
+
 PRINT_INTERVAL = 100_000
-
-TIMESTEP_US = 10.24

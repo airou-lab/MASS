@@ -19,7 +19,6 @@ Implemented agent types include:
 * SAA Agents — Sense-and-Avoid heuristic agents
 * PPO Agents — Proximal Policy Optimization agents
 * DQN Agents — Deep Q-Network agents
-* DPG Agents — Deterministic Policy Gradient agents
 * MFOS Agents — Evolutionary/meta-learning agents
 * Ablated MFOS Agents — Simplified MFOS variants used for ablation studies
 
@@ -89,10 +88,6 @@ Implemented learning frameworks include:
 * Value-based reinforcement learning
 * Experience replay memory
 * Target network updates
-
-## DPG
-
-* Deterministic policy gradient optimization
 
 ## MFOS
 

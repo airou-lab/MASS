@@ -5,22 +5,23 @@ import colorsys
 import torch
 import numpy as np
 import pandas as pd
+import itertools
 from Agents.Control.StaticAgent import StaticAgent
 from Agents.Control.StaticAgent import StaticType
 from Agents.Control.SAAAgent import SAAAgent
 from Agents.PPO.PPOAgent import PPOAgent
+from Agents.PPO.MAPPOAgent import MAPPOAgent, MAPPOCoordinator
 from Agents.DQN.DQNAgent import DQNAgent
-from Agents.DPG.DPGAgent import DPGAgent
-from Agents.Control.RandomStartAgent import FixedStartAgent
-from Agents.MFOS.MFOSAgent import AblatedMFOSAgent
-from Agents.MFOS.MFOSAgent import MFOSAgent
-from collections import deque
+from Agents.Control.FixedStartAgent import FixedStartAgent
+from Agents.MFOS.MFOSAgent2 import AblatedMFOSAgent
+from Agents.MFOS.MFOSAgent2 import MFOSAgent
 from rewards import Rewards
 from signal_processing import SignalProcessor
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap, BoundaryNorm
 from matplotlib.ticker import FuncFormatter
 from Agents.Checkpoints.checkpoint_utils import load_agents, save_agents
+from collections import defaultdict
 
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
@@ -47,6 +48,47 @@ class Environment:
             previousState[exec_start:exec_stop] = True
             
         return previousState
+    
+    def get_observation_window(self, state, agent, offset_idx):
+        """
+        Returns a fixed-size observation window centered on center_bin.
+
+        Parameters
+        ----------
+        state : np.ndarray
+            Full occupancy state.
+        center_bin : int
+            Center of the observation.
+        observation_size : int
+            Number of bins in the observation.
+
+        Returns
+        -------
+        np.ndarray
+            Observation window of length observation_size.
+        """
+
+        fftSize = len(state)
+        
+        center_norm = agent.currentObservationCenters[offset_idx]
+        center_bin = agent.normalizedToBin(normalizedVal=center_norm, bwBins=self.cfg.OBSERVATION_BIN_SIZE)
+
+        half = self.cfg.OBSERVATION_BIN_SIZE // 2
+
+        start = center_bin - half
+        stop = start + self.cfg.OBSERVATION_BIN_SIZE
+
+        # Shift window if it extends below 0
+        if start < 0:
+            stop -= start
+            start = 0
+
+        # Shift window if it extends beyond the FFT
+        if stop > fftSize:
+            start -= (stop - fftSize)
+            stop = fftSize
+
+        return state[start:stop].copy()
 
     # Returns action corresponding to longest deadspace of previous state bandwidth
     def getLargestDeadSpaceInterval(self, prevState):
@@ -68,13 +110,93 @@ class Environment:
 
         return int(starts[idx]), int(ends[idx])
 
+    def build_observation_state(
+        self,
+        staticState,
+        listOfAgents,
+        iteration,
+        staticDataPresent=True
+    ):
+        fftSize = self.cfg.FFT_SIZE
 
+        # Label map (0 = nothing)
+        state = np.zeros(fftSize, dtype=np.int16)
+        alpha_mask = np.zeros(fftSize, dtype=float)
+
+        state[staticState] = 1
+        alpha_mask[staticState] = 1.0
+
+        for idx, agent in enumerate(listOfAgents):
+
+            if agent.currentAction is None or isinstance(agent, (FixedStartAgent, SAAAgent)):
+                continue
+
+            agent_label = idx + (2 if staticDataPresent else 1)
+
+            # Observation window
+            if (
+                self.cfg.LIMIT_OBSERVATION
+                and hasattr(agent, "currentObservationCenters")
+            ):
+
+                snapshot_idx = (
+                    iteration - agent.startIndex
+                ) % self.cfg.ITERATIONS_PER_PULSE
+
+                offset_idx = min(
+                    snapshot_idx * agent.observationCenterCount
+                    // self.cfg.ITERATIONS_PER_PULSE,
+                    agent.observationCenterCount - 1
+                )
+
+                obs_center_norm = agent.currentObservationCenters[offset_idx]
+                obs_center_bin = agent.normalizedToBin(normalizedVal=obs_center_norm, bwBins=self.cfg.OBSERVATION_BIN_SIZE)
+                half = self.cfg.OBSERVATION_BIN_SIZE // 2
+
+                left = obs_center_bin - half
+                right = left + self.cfg.OBSERVATION_BIN_SIZE
+                
+                if left < 0:
+                    right -= left
+                    left = 0
+
+                # Shift window if it extends beyond the FFT
+                if right > fftSize:
+                    left -= (right - fftSize)
+                    right = fftSize
+
+                # Don't overwrite transmissions already drawn
+                observe = alpha_mask[left:right] < 1.0
+
+                tmp = state[left:right]
+                tmp[observe] = agent_label
+                state[left:right] = tmp
+
+                tmp = alpha_mask[left:right]
+                tmp[observe] = 0.30
+                alpha_mask[left:right] = tmp
+
+            # -------------------------------------------------
+            # Transmission
+            # -------------------------------------------------
+            if agent.isTransmitting:
+
+                s, e = agent.currentAction
+
+                s = max(0, s)
+                e = min(fftSize, e)
+
+                state[s:e] = agent_label
+                alpha_mask[s:e] = 1.0
+
+        return state, alpha_mask
 
     def build_labeled_state(
         self,
         staticState,
         listOfAgents,
-        binOwnership
+        binOwnership,
+        staticDataPresent=True
     ):
         fftSize = self.cfg.FFT_SIZE
         # State is just ownership
@@ -102,7 +224,7 @@ class Environment:
             if s >= e:
                 continue
 
-            agent_id = idx + 2
+            agent_id = idx + (2 if staticDataPresent else 1)
 
             if agent.isTransmitting:
                 ownership_slice = binOwnership[s:e]
@@ -124,7 +246,7 @@ class Environment:
                 alpha_mask[s:e][listen_mask] = 0.3
 
         # Collision override
-        collision_label = len(listOfAgents) + 2
+        collision_label = len(listOfAgents) + (3 if staticDataPresent else 2)
 
         state[collision_mask] = collision_label
         alpha_mask[collision_mask] = 1.0
@@ -158,7 +280,7 @@ class Environment:
 
         return ListedColormap(colors)
 
-    def updateBinOwnership(self, binOwnership, staticState, cognitiveAgents):
+    def updateBinOwnership(self, binOwnership, staticState, cognitiveAgents, staticDataPresent=True):
         """
         Simultaneous ownership update with:
         - Static priority
@@ -201,7 +323,7 @@ class Environment:
             if start >= stop:
                 continue
 
-            agent_id = idx + 2
+            agent_id = idx + (2 if staticDataPresent else 1)
 
             for i in range(start, stop):
                 claim_counts[i] += 1
@@ -242,14 +364,29 @@ class Environment:
                 else:
                     binOwnership[i] = 0
 
+    def enumerate_agents_by_class(self, cognitiveAgents):
+        counters = defaultdict(int)
+
+        for agent in cognitiveAgents:
+            class_name = agent.__class__.__name__
+            counters[class_name] += 1
+            yield agent, class_name, counters[class_name]
 
     def mean_std_every_n(self, rewards, n=4096):
         rewards = np.asarray(rewards)
+
         usable_len = (len(rewards) // n) * n
+
+        if usable_len == 0:
+            return np.array([]), np.array([]), np.array([])
+
         blocks = rewards[:usable_len].reshape(-1, n)
+
         mean = blocks.mean(axis=1)
         std = blocks.std(axis=1)
+
         x = np.arange(len(mean)) * n
+
         return x, mean, std
 
 
@@ -406,16 +543,23 @@ class Environment:
 
         plt.tight_layout()
 
-        plt.show()
+    def save_plot(self, filename):
+        filepath = os.path.join(
+            self.cfg.OUTPUT_DIR,
+            filename
+        )
 
-    def run(self):
-        currentState = staticState = self.initState() # S
-        occupiedBwPerIteration = []
-        spectrumSampleSize=30_000
-        allStates = []
-        deadspace = [] # MHz
-        staticAgentRNG = np.random.default_rng(self.cfg.SEED)
-        self.cfg.SEED += 1
+        plt.savefig(
+            filepath,
+            dpi=200,
+            bbox_inches="tight"
+        )
+
+        print(f"Saved plot: {filepath}")
+        if self.cfg.HEADLESS:
+            plt.close()
+
+    def initializeCognitiveAgents(self, startingFrequency):
         randomStartAgentRNG = np.random.default_rng(self.cfg.SEED)
         self.cfg.SEED += 1
         dqnSeed = self.cfg.SEED
@@ -424,726 +568,1624 @@ class Environment:
         self.cfg.SEED += 1
         mfosSeed=self.cfg.SEED
         self.cfg.SEED += 1
-        torch.Generator(device=self.cfg.DEVICE).manual_seed(self.cfg.SEED)
+        ablatedMfosSeed=self.cfg.SEED
+        self.cfg.SEED += 1
+        mappoSeed=self.cfg.SEED
+        self.cfg.SEED += 1
 
-
-        liveDataFilename = self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE]
-        storedStateFile = self.cfg.STORED_STATE_MAP[liveDataFilename]
-        startingFrequency = self.cfg.STARTING_FREQUENCY_MAP[storedStateFile]
-
-        if not self.cfg.SIM_MODE and not os.path.exists(storedStateFile) and not os.path.exists(liveDataFilename):
-            print(f"Warning: files not found -> {storedStateFile} -> {liveDataFilename}")
-            self.cfg.SIM_MODE = True
-
-        # If precomputed file exists, just load it
-        if not self.cfg.SIM_MODE:
-            if os.path.exists(storedStateFile):
-                npz = np.load(storedStateFile)
-                liveData = npz["states"]  # shape (num_samples, fftSize), dtype=bool
-                print("Loaded precomputed states:", liveData.shape)
-            else:
-                liveData = []
-                sp = SignalProcessor(self.cfg)
-                with open(liveDataFilename, "rb") as f:
-                    while True:
-                        state = sp.compute_state_from_file(f)
-                        if state is None:
-                            break
-                        liveData.append(state)
-                
-                liveData = np.stack(liveData)  # (num_samples, fftSize)
-                
-                # Save for future reuse
-                np.savez_compressed(storedStateFile, states=liveData)
-                print("Saved precomputed states:", liveData.shape)
-
-        iterations = self.cfg.ITERATIONS if self.cfg.SIM_MODE else liveData.shape[0]
-        timestep = pulseWidth = 10.24
-        iterationsInPulse = int(self.cfg.PRI / timestep)
-
-        allCogAgents = []
-        allCogAgentsStartIndices = []
-
-        # Static Agents For Simulating Environment
-        staticAgents = []
-        numLargeAgents = self.cfg.AGENTS['static']['fat'] # pw .1 - .25K, interval 10K, 150-175 bins wide
-        numSkinnyAgents = self.cfg.AGENTS['static']['skinny'] # pw .25K, interval 2K, 20 bins wide
-        numPulsedAgents = self.cfg.AGENTS['static']['pulsed'] # pw .1K, interval = 4K, 30-40 bins wide on/off
-        numRectangleAgents = self.cfg.AGENTS['static']['rectangular'] # pw = 50, interval = 10 -250,  60-680 bins
-        numStaticAgents = numLargeAgents + numSkinnyAgents + numPulsedAgents + numRectangleAgents
-        for staticAgent in range(numLargeAgents):
-            staticAgents.append(StaticAgent(rng=staticAgentRNG, staticType=StaticType.Fat, agentTypeIndex=staticAgent))
-        for staticAgent in range(numSkinnyAgents):
-            staticAgents.append(StaticAgent(rng=staticAgentRNG, staticType=StaticType.Skinny, agentTypeIndex=staticAgent))
-        for staticAgent in range(numPulsedAgents):
-            staticAgents.append(StaticAgent(rng=staticAgentRNG, staticType=StaticType.Pulsed, agentTypeIndex=staticAgent))
-        for staticAgent in range(numRectangleAgents):
-            staticAgents.append(StaticAgent(rng=staticAgentRNG, staticType=StaticType.Rectangular, agentTypeIndex=staticAgent))
+        cognitiveAgents = []
 
         # Random Single Action Agent
-        numRandomStartAgents = self.cfg.AGENTS['random_start']
-        randomStartAgents = []
-        for randAgent in range(numRandomStartAgents):
-            randomStartAgents.append(FixedStartAgent(rng=randomStartAgentRNG))
-            randomStartAgents[randAgent].storeAction(randomStartAgents[randAgent].curActionAsCenterFreqBW(self.cfg.BIN_SIZE, startingFrequency))
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(randomStartAgents[randAgent])
+        for _ in range(self.cfg.AGENTS['random_start']):
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
+            randAgent = FixedStartAgent(currentAction=(160,250),
+                                        rng=randomStartAgentRNG, 
+                                        startIndex=startIndex, 
+                                        binSize=self.cfg.BIN_SIZE, 
+                                        startingFrequency=startingFrequency, 
+                                        pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                                        fullObservation=(not self.cfg.LIMIT_OBSERVATION))
+            randAgent.storeAction(randAgent.curActionAsCenterFreqBW())
+            cognitiveAgents.append(randAgent)
             
         # SAA Agent Parameters
-        numSaaAgents = self.cfg.AGENTS['saa'] # Sense-And-Avoid
-        saaAgents = []
-        for saaAgent in range(numSaaAgents):
-            saaAgents.append(SAAAgent())
-
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(saaAgents[saaAgent])
+        for _ in range(self.cfg.AGENTS['saa']):
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
+            saaAgent = SAAAgent(startIndex=startIndex, 
+                                binSize=self.cfg.BIN_SIZE, 
+                                startingFrequency=startingFrequency, 
+                                pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                                fullObservation=(not self.cfg.LIMIT_OBSERVATION))
+            cognitiveAgents.append(saaAgent)
             
         # PPO Agent Parameters
-        numPpoAgents = self.cfg.AGENTS['ppo'] # Proximal Policy Optimization
-        ppoAgents = []
-        for ppoAgent in range(numPpoAgents):
+        for ppoAgentI in range(self.cfg.AGENTS['ppo']):
             bestConfig = {
-                "lr": 5.0e-4,   # log-uniform
-                "gamma": 0.95,                        # uniform
-                "lam": 0.95,
-                "clip": 0.2,
-                "entropy_coef": 1.0e-3,
-                "batch_size": 16,
-                "bptt_chunk": 32
+                "lr": 3.6e-4,   # log-uniform
+                "gamma": 0.9514,                        # uniform
+                "lam": 0.9514,
+                "clip": 0.277,
+                "entropy_coef": 0.04019,
+                "batch_size": 64,
+                "bptt_chunk": 20
             }
-            
-            ppoAgents.append(PPOAgent(fftSize=self.cfg.FFT_SIZE, 
-                                      cpiLen=self.cfg.CPI_LEN, 
-                                      device=self.cfg.DEVICE,
-                                      gamma=bestConfig.get("gamma"),
-                                      lam=bestConfig.get("lam"),
-                                      clip_eps=bestConfig.get("clip"),
-                                      lr=bestConfig.get("lr"),
-                                      batch_size=bestConfig.get("batch_size"),
-                                      bptt_chunk=bestConfig.get("bptt_chunk"),
-                                      entropy_coef=bestConfig.get("entropy_coef"),
-                                      seed=ppoSeed+ppoAgent))
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(ppoAgents[ppoAgent])
+
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
+            ppoAgent = PPOAgent(fftSize=self.cfg.FFT_SIZE,
+                                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                                cpiLen=self.cfg.CPI_LEN, 
+                                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
+                                observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
+                                device=self.cfg.DEVICE,
+                                gamma=bestConfig.get("gamma"),
+                                lam=bestConfig.get("lam"),
+                                clip_eps=bestConfig.get("clip"),
+                                lr=bestConfig.get("lr"),
+                                batch_size=bestConfig.get("batch_size"),
+                                bptt_chunk=bestConfig.get("bptt_chunk"),
+                                entropy_coef=bestConfig.get("entropy_coef"),
+                                horizon=int(1024 / self.cfg.PULSES_PER_ACTION),
+                                seed=ppoSeed+ppoAgentI,
+                                startIndex=startIndex, 
+                                binSize=self.cfg.BIN_SIZE, 
+                                startingFrequency=startingFrequency, 
+                                pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                                fullObservation=(not self.cfg.LIMIT_OBSERVATION))
+            cognitiveAgents.append(ppoAgent)
 
         # DQN Agent Parameters
-        BANDWIDTHS = [96, 128, 160] #[32, 64, 96]
-        CENTERS = np.linspace(0, self.cfg.FFT_SIZE-1, 32, dtype=int)
-        DQN_ACTIONS = []
-        for bw in BANDWIDTHS:
-            for c in CENTERS:
-                start = max(0, c - bw // 2)
-                stop  = min(self.cfg.FFT_SIZE, start + bw)
-                if stop - start == bw:
-                    DQN_ACTIONS.append((start, stop))
         numDqnAgents = self.cfg.AGENTS['dqn']
-        dqnAgents = []
-        for dqnAgent in range(numDqnAgents):
-            
-            bestConfig = {
-                "lr": 4.42e-5,   # log-uniform
-                "gamma": 0.9,                        # uniform
-                "epsilon": 1.0,
-                "batch_size": 32            
-            }
-            
-            dqnAgents.append(DQNAgent(actionList=DQN_ACTIONS,
-                            fftSize=self.cfg.FFT_SIZE,
-                            seed=dqnSeed+dqnAgent,
-                            cpiLen=self.cfg.CPI_LEN, 
-                            device=self.cfg.DEVICE,
-                            epsilon=bestConfig.get("epsilon"),
-                            gamma=bestConfig.get("gamma"),
-                            lr=bestConfig.get("lr"), 
-                            batch_size=bestConfig.get("batch_size")))
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(dqnAgents[dqnAgent])
+        if numDqnAgents > 0:
+            BANDWIDTHS = [96, 128, 160] #[32, 64, 96]
+            CENTERS = np.linspace(0, self.cfg.FFT_SIZE-1, 32, dtype=int)
+            observationCenterCount = (self.cfg.FFT_SIZE + self.cfg.OBSERVATION_BIN_SIZE - 1) // self.cfg.OBSERVATION_BIN_SIZE
+            OBSERVATION_CENTERS = np.linspace(
+                self.cfg.OBSERVATION_BIN_SIZE // 2,
+                self.cfg.FFT_SIZE - self.cfg.OBSERVATION_BIN_SIZE // 2,
+                observationCenterCount,
+                dtype=int
+            )
+            DQN_ACTIONS = []
+            for bw in BANDWIDTHS:
+                for tx_center in CENTERS:
 
+                    start = max(0, tx_center - bw // 2)
+                    stop = min(self.cfg.FFT_SIZE, start + bw)
+
+                    if stop - start != bw:
+                        continue
+                    if self.cfg.LIMIT_OBSERVATION:
+                        for obs_centers in itertools.combinations_with_replacement(OBSERVATION_CENTERS, self.cfg.OBSERVATION_CENTER_COUNT):
+                            DQN_ACTIONS.append((start, stop, obs_centers))
+                    else:
+                        DQN_ACTIONS.append((start, stop))
+            for dqnI in range(numDqnAgents):
+                bestConfig = {
+                    "lr": 4.42e-5,   # log-uniform
+                    "gamma": 0.9281,                        # uniform
+                    "epsilon": 0.8175,
+                    "batch_size": 32            
+                }
+                
+                startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
+                dqnAgent = DQNAgent(actionList=DQN_ACTIONS,
+                                fftSize=self.cfg.FFT_SIZE,
+                                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                                seed=dqnSeed+dqnI,
+                                cpiLen=self.cfg.CPI_LEN, 
+                                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
+                                observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT, 
+                                device=self.cfg.DEVICE,
+                                epsilon=bestConfig.get("epsilon"),
+                                gamma=bestConfig.get("gamma"),
+                                lr=bestConfig.get("lr"), 
+                                batch_size=bestConfig.get("batch_size"),
+                                startIndex=startIndex, 
+                                binSize=self.cfg.BIN_SIZE, 
+                                startingFrequency=startingFrequency, 
+                                pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                                fullObservation=(not self.cfg.LIMIT_OBSERVATION))
+                cognitiveAgents.append(dqnAgent)
         # M-FOS Agent Initialization
-        numMfosAgents = self.cfg.AGENTS['mfos']
-        mfosAgents = []
-        for mfosAgentI in range(numMfosAgents):
+        for mfosAgentI in range(self.cfg.AGENTS['mfos']):
             base_genome = {
-                "lr": 4.99e-4,
-                "gamma": 0.9509,
-                "exploration_center": 0.711,
-                "exploration_bw": 0.06077,
-                "entropy_coef": .00401
+                "lr": 2.82e-4,
+                "gamma": 0.975,
+                "lam": 0.95,
+                "clip_eps": 0.2,
+                "entropy_coef_tx": 0.005,
+                "entropy_coef_obs": 0.005
             }
             # base_genome = None # Random Genomes
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
             mfosAgent = MFOSAgent(
                 population_size=5,
-                base_genome=None,#base_genome,
+                base_genome=base_genome,
                 mutation_scale=0.05,
-                elite_fraction=0.4,
+                elite_fraction=.4,
                 fresh_fraction=0.2,
-                seed=self.cfg.SEED + mfosAgentI, #42075 is good for random genomes and weights?
+                seed=mfosSeed + mfosAgentI, #42075 is good for random genomes and weights?
                 device=self.cfg.DEVICE,
                 fftSize=self.cfg.FFT_SIZE,
-                cpiLen=self.cfg.CPI_LEN
+                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                cpiLen=self.cfg.CPI_LEN, 
+                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
+                observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
+                startIndex=startIndex, 
+                binSize=self.cfg.BIN_SIZE, 
+                startingFrequency=startingFrequency, 
+                pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                fullObservation=(not self.cfg.LIMIT_OBSERVATION)
             )
-            mfosAgents.append(mfosAgent)
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(mfosAgent)
-
-        # DPG Agent Initialization
-        numDpgAgents = self.cfg.AGENTS['dpg']
-        dpgAgents = []
-        for i in range(numDpgAgents):
-            dpgAgents.append(DPGAgent(fftSize=self.cfg.FFT_SIZE, device=self.cfg.DEVICE))
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(dpgAgents[i])
+            cognitiveAgents.append(mfosAgent)
 
         # Ablated M-FOS Agent Initialization
-        numAblatedMfosAgents = self.cfg.AGENTS['ablated_mfos']
-        ablatedMFOSAgents = []
-        for mfosAgentI in range(numAblatedMfosAgents):
-            genome = {
-                "lr": 4.99e-4,
-                "gamma": 0.9509,
-                "exploration_center": 0.711,
-                "exploration_bw": 0.06077,
-                "entropy_coef": .00401
+        for mfosAgentI in range(self.cfg.AGENTS['ablated_mfos']):
+            base_genome = {
+                "lr": 2.82e-4,
+                "gamma": 0.975,
+                "lam": 0.95,
+                "clip_eps": 0.2,
+                "entropy_coef_tx": 0.005,
+                "entropy_coef_obs": 0.005
             }
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
             ablatedMfosAgent = AblatedMFOSAgent(
                 fftSize=self.cfg.FFT_SIZE,
-                cpiLen=self.cfg.CPI_LEN,
+                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                cpiLen=self.cfg.CPI_LEN, 
+                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
+                observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
                 device=self.cfg.DEVICE,
-                genome=None,#genome,
-                seed=self.cfg.SEED + mfosAgentI + 1 #42075 is good for random genomes and weights?
+                genome=base_genome,
+                seed=ablatedMfosSeed + mfosAgentI, #42075 is good for random genomes and weights?
+                startIndex=startIndex, 
+                binSize=self.cfg.BIN_SIZE, 
+                startingFrequency=startingFrequency, 
+                pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                fullObservation=(not self.cfg.LIMIT_OBSERVATION)
             )
-            ablatedMFOSAgents.append(ablatedMfosAgent)
-            startIndex = torch.randint(0, iterationsInPulse, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            allCogAgentsStartIndices.append(startIndex)
-            allCogAgents.append(ablatedMfosAgent)
+            cognitiveAgents.append(ablatedMfosAgent)
+
+        for _ in range(self.cfg.AGENTS['mappo']):
+            bestConfig = {
+                "lr": 3.6e-4,   # log-uniform
+                "gamma": 0.9514,                        # uniform
+                "lam": 0.9514,
+                "clip": 0.277,
+                "entropy_coef": 0.04019,
+                "batch_size": 64,
+                "bptt_chunk": 20
+            }
+
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
+            
+            
+            mappoCoordinator = MAPPOCoordinator(
+                num_agents=self.cfg.MAPPO["agent_count"], 
+                observationSize=self.cfg.OBSERVATION_BIN_SIZE, 
+                spectrum_dim=26,
+                lstm_hidden=64,
+                action_dim = (
+                    2 + self.cfg.OBSERVATION_CENTER_COUNT if self.cfg.LIMIT_OBSERVATION
+                    else 2
+                ),
+                num_heads=3,
+                num_snapshots=self.cfg.ITERATIONS_PER_PULSE,
+                fullObservation=(not self.cfg.LIMIT_OBSERVATION),
+                device=self.cfg.DEVICE,
+                lr=bestConfig.get("lr"), 
+                gamma=bestConfig.get("gamma"), 
+                lam=bestConfig.get("lam"), 
+                clip=bestConfig.get("clip"),
+                entropy_coef=bestConfig.get("entropy_coef"), 
+                batch_size=bestConfig.get("batch_size"), 
+                bptt_chunk=bestConfig.get("bptt_chunk"),
+                rollout_length=256, 
+                epochs=4, 
+                hidden_dim=64,
+                max_grad_norm=0.5
+            )
+            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
+            for ppoAgentI in range(self.cfg.MAPPO["agent_count"]):
+                mappoAgent = MAPPOAgent(
+                            currentAction=None, 
+                            fftSize=self.cfg.FFT_SIZE, 
+                            observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                            cpiLen=self.cfg.CPI_LEN, 
+                            iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
+                            observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
+                            startIndex=startIndex, 
+                            binSize=self.cfg.BIN_SIZE, 
+                            startingFrequency=startingFrequency, 
+                            pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                            fullObservation=(not self.cfg.LIMIT_OBSERVATION), 
+                            agent_index=ppoAgentI, 
+                            coordinator=mappoCoordinator, 
+                            device=self.cfg.DEVICE,
+                            lr=bestConfig.get("lr"), 
+                            gamma=bestConfig.get("gamma"), 
+                            lam=bestConfig.get("lam"), 
+                            clip_eps=bestConfig.get("clip"),
+                            entropy_coef=bestConfig.get("entropy_coef"), 
+                            batch_size=bestConfig.get("batch_size"), 
+                            bptt_chunk=bestConfig.get("bptt_chunk"),
+                            spectrum_dim=26,
+                            lstm_hidden=64,
+                            seed=None
+                )
+                cognitiveAgents.append(mappoAgent)
+                
 
         if self.cfg.LOAD_CHECKPOINTS:
-            load_agents(allCogAgents, self.cfg.CHECKPOINT_DIR, self.cfg.DEVICE)
-
-        lastPulseStates = []
-        for agent in allCogAgents:
-            lastPulseStates.append(deque(maxlen=iterationsInPulse))
-
-        binOwnership = np.zeros(self.cfg.FFT_SIZE, dtype=np.int8) # 0=unowned, 1=staticOwner, 2+=cogUser
+            load_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR, self.cfg.DEVICE)
 
 
-        spectrumSampleStartWindow = self.cfg.SPECTRUM_SAMPLE_SIZE
-        spectrumSampleMiddleStart = (iterations // 2) - (self.cfg.SPECTRUM_SAMPLE_SIZE // 2)
-        spectrumSampleMiddleEnd = (iterations // 2) + (self.cfg.SPECTRUM_SAMPLE_SIZE // 2)
-        spectrumSampleEndStart = iterations - self.cfg.SPECTRUM_SAMPLE_SIZE
+        return cognitiveAgents
 
+    def initializeStaticAgents(self):
+        rng = np.random.default_rng(self.cfg.SEED)
+        self.cfg.SEED += 1
 
-        # main loop
-        for i in range(iterations): # 1 = 12.8 microseconds
-            if not self.cfg.EVAL_MODE and i == int(iterations * self.cfg.EVAL_SPLIT):
-                self.cfg.EVAL_MODE = True
-                for ppoAgent in ppoAgents:
-                    ppoAgent.policy.eval()
-                for dqnAgent in dqnAgents:
-                    dqnAgent.policy.eval()
-                    dqnAgent.epsilon = 0.0
-                for mfosAgent in mfosAgents:
-                    mfosAgent.set_eval_mode()
-                for ablatedMfosAgent in ablatedMFOSAgents:
-                    ablatedMfosAgent.set_eval_mode()
-                    
+        staticAgents = []
+        for staticAgent in range(self.cfg.AGENTS['static']['fat']): # pw .1 - .25K, interval 10K, 150-175 bins wide
+            staticAgents.append(StaticAgent(rng=rng, staticType=StaticType.Fat, agentTypeIndex=staticAgent))
+        for staticAgent in range(self.cfg.AGENTS['static']['skinny']): # pw .25K, interval 2K, 20 bins wide
+            staticAgents.append(StaticAgent(rng=rng, staticType=StaticType.Skinny, agentTypeIndex=staticAgent))
+        for staticAgent in range(self.cfg.AGENTS['static']['pulsed']): # pw .1K, interval = 4K, 30-40 bins wide on/off
+            staticAgents.append(StaticAgent(rng=rng, staticType=StaticType.Pulsed, agentTypeIndex=staticAgent))
+        for staticAgent in range(self.cfg.AGENTS['static']['rectangular']): # pw = 50, interval = 10 -250,  60-680 bins
+            staticAgents.append(StaticAgent(rng=rng, staticType=StaticType.Rectangular, agentTypeIndex=staticAgent))
+
+        return staticAgents
+
+    def load_recording(self, data_choice):
+        realDataFilename = self.cfg.SPECTRUM_FILES[data_choice]
+        storedStateFile = self.cfg.STORED_STATE_MAP[realDataFilename]
+        startingFrequency = self.cfg.STARTING_FREQUENCY_MAP[storedStateFile]
+
+        if os.path.exists(storedStateFile):
+            with np.load(storedStateFile) as npz:
+                states = npz["states"]
+        else:
+            if not os.path.exists(realDataFilename):
+                raise FileNotFoundError(realDataFilename)
+
+            sp = SignalProcessor(self.cfg)
+            states = []
+
+            with open(realDataFilename, "rb") as f:
+                while True:
+                    state = sp.compute_state_from_file(f)
+                    if state is None:
+                        break
+                    states.append(state)
+
+            states = np.stack(states)
+
+            np.savez_compressed(storedStateFile, states=states)
+
+        return {
+            "name": data_choice,
+            "states": states,
+            "startingFrequency": startingFrequency,
+        }
+
+    def load_all_recordings(self):
+        datasets = {}
+
+        train_split = self.cfg.TRAIN_SPLIT
+        # eval_split = self.cfg.EVAL_SPLIT
+
+        validation_split = self.cfg.VALIDATION_SPLIT
+        test_split = self.cfg.TEST_SPLIT
+
+        # if not np.isclose(train_split + eval_split, 1.0):#validation_split + test_split, 1.0):
+        #     raise ValueError("TRAIN_SPLIT + EVAL_SPLIT must equal 1.")
+
+        for choice in self.cfg.DATA_CHOICES:
+            recording = self.load_recording(choice)
+            states = recording["states"]
+
+            n = len(states)
+
+            train_end = int(n * train_split)
+            # eval_end = train_end + int(n * eval_split)
+            # validation_end = train_end + int(n * validation_split)
+
+            train = states[:train_end]
+            eval = states[train_end:]
+            # validation = states[train_end:validation_end]
+            # test = states[validation_end:]
+
+            # if min(len(train), len(validation), len(test)) == 0:
+            #     raise ValueError(f"Recording {choice} is too short for the requested split.")
+
+            datasets[choice] = {
+                "name": choice,
+                "startingFrequency": recording["startingFrequency"],
+                "train": train,
+                # "validation": validation,
+                # "test": test,
+                "test": eval,
+            }
+
+            print(
+                f"\n{choice}: {n:,} total snapshots"
+                f"\n  Training:   {len(train):,}"
+                # f"\n  Validation: {len(validation):,}"
+                f"\n  Test:       {len(eval):,}"
+            )
+
+        return datasets
+
+    def make_training_schedule(self, datasets):
+        block_size = self.cfg.TRAIN_BLOCK_SIZE
+        blocks = []
+
+        for name, dataset in datasets.items():
+            states = dataset["train"]
+
+            for start in range(0, len(states), block_size):
+                end = min(start + block_size, len(states))
+
+                blocks.append({
+                    "name": name,
+                    "states": states[start:end],
+                    "startingFrequency": dataset["startingFrequency"],
+                })
+
+        if self.cfg.SHUFFLE_TRAIN_BLOCKS:
+            rng = np.random.default_rng(self.cfg.SEED)
+            rng.shuffle(blocks)
+
+        print(f"\nCreated {len(blocks)} training blocks.")
+
+        return blocks
+
+    def _prepare_agents_for_segment(self, cognitiveAgents, eval_mode):
+        for agent in cognitiveAgents:
+            if eval_mode:
+                agent.setEvalMode()
+            else:
+                agent.setTrainMode()
+
+            agent.beginEpisode()
+
+    def run_recording_segment(
+        self,
+        realData,
+        recordingName,
+        startingFrequency,
+        cognitiveAgents,
+        eval_mode,
+        segment_type,
+        allStates,
+        observationStates,
+        sample_start,
+        global_offset
+    ):
+        iterations = len(realData)
+
+        if iterations == 0:
+            raise ValueError(f"Empty dataset for {recordingName}")
+
+        self.cfg.EVAL_MODE = eval_mode
+
+        currentState = staticState = cognitiveState = self.initState()
+
+        occupiedBwPerIteration = []
+        deadspace = []
+
+        # Fresh static environment for this segment.
+        staticAgents = self.initializeStaticAgents()
+
+        binOwnership = np.zeros(self.cfg.FFT_SIZE, dtype=np.int8)
+
+        staticDataPresent = len(staticAgents) > 0 or not self.cfg.SIM_MODE
+
+        print(
+            f"\nRunning {segment_type}: {recordingName} "
+            f"({iterations:,} snapshots)"
+        )
+
+        # Main environment loop
+        for i in range(iterations):
+
             if i % 100_000 == 0:
-                print(int(i/1000), "K iterations completed.")
-            
-            # store previous state space without the active agents action
-            for idx, _ in enumerate(allCogAgents):
-                prevStateWithoutAgent = staticState.copy()
-                if self.cfg.MULTI_AGENT:
-                    for idx2, agent2 in enumerate(allCogAgents):
-                        if idx != idx2 and agent2.isTransmitting:
-                            prevStateWithoutAgent = self.updateStateInterval(prevStateWithoutAgent, agent2.currentAction)
-                lastPulseStates[idx].append(prevStateWithoutAgent)
+                print(f"{recordingName}: {int(i / 1000)} K iterations completed.")
 
-            # Generate actions for agents
-            for agentI, agent in enumerate(allCogAgents):
-                if i % iterationsInPulse == allCogAgentsStartIndices[agentI]: # every 204.8 usec
-                    agentStates = lastPulseStates[agentI]
-                    if len(agentStates) == iterationsInPulse:
-                        agent.selectAction(state_seq=agentStates, eval_mode=self.cfg.EVAL_MODE)
-                        agent.storeAction(agent.curActionAsCenterFreqBW(self.cfg.BIN_SIZE, startingFrequency))
-                elif i % iterationsInPulse == ((allCogAgentsStartIndices[agentI]+1) % iterationsInPulse): # Pulse lasts one iteration, then listens for PRI duration
-                    allCogAgents[agentI].isTransmitting = False         
+            # Generate actions for cognitive agents
+            for agent in cognitiveAgents:
+                if len(agent.lastPulseStates) == agent.iterationsPerPulse:
+                    if i % agent.iterationsPerAction == agent.startIndex:
+                        agent.selectAction(eval_mode=eval_mode, obs_only=False)
+                        agent.storeAction(agent.curActionAsCenterFreqBW())
+                    elif (
+                        i % agent.iterationsPerPulse == agent.startIndex
+                        and agent.currentAction is not None
+                    ):
+                        agent.selectAction(eval_mode=eval_mode, obs_only=True)
+                        agent.storeAction(agent.curActionAsCenterFreqBW())
+                    elif (
+                        i % agent.iterationsPerPulse
+                        == ((agent.startIndex + 1) % agent.iterationsPerPulse)
+                    ):
+                        agent.isTransmitting = False
 
-                    
-            
-            # Static Agent Actions. Simulate frequency changes
+            # Generate static-agent activity
             currentState = self.initState()
+
             for staticAgent in staticAgents:
                 staticAgent.iterateCurrentAction()
-                currentState = self.updateStateInterval(currentState, staticAgent.currentAction)
 
-            if self.cfg.SIM_MODE == False: # Use Live Data
-                currentState = currentState | liveData[i%len(liveData)]
-                
+                currentState = self.updateStateInterval(
+                    currentState,
+                    staticAgent.currentAction
+                )
+
+            # Insert recorded spectrum data
+            if not self.cfg.SIM_MODE:
+                currentState = currentState | realData[i]
+
+            environmentalState = currentState.copy()
             staticState = currentState.copy()
-            
-            # Update state
-            if self.cfg.MULTI_AGENT:
-                for agent in allCogAgents:
-                    if agent.isTransmitting:
-                        currentState = self.updateStateInterval(currentState, agent.currentAction)
-            occupiedBwPerIteration.append(np.sum(currentState) * self.cfg.BIN_SIZE)
-            
-            self.updateBinOwnership(
-                binOwnership=binOwnership, 
-                staticState=staticState, 
-                cognitiveAgents=allCogAgents
-            )
-            # Only build labeled state for final sample size
-            if (
-                i < spectrumSampleStartWindow 
-                or (spectrumSampleMiddleStart <= i < spectrumSampleMiddleEnd)
-                or i >= spectrumSampleEndStart
-            ): 
-                allStates.append(self.build_labeled_state(
-                    staticState=staticState,
-                    listOfAgents=allCogAgents,
-                    binOwnership=binOwnership
-                ))
-            deadSpaceInterval = self.getLargestDeadSpaceInterval(currentState)
-            if deadSpaceInterval == None:
-                deadspace.append(0)
-            else: 
-                deadspace.append((deadSpaceInterval[1] - deadSpaceInterval[0]) * self.cfg.BIN_SIZE)
-            
 
-            # Compute reward for cognitive agents
+            # Add cognitive-agent transmissions
+            cognitiveState = self.initState()
+
+            if self.cfg.MULTI_AGENT:
+                for agent in cognitiveAgents:
+                    if agent.isTransmitting:
+                        cognitiveState = self.updateStateInterval(
+                            cognitiveState,
+                            agent.currentAction
+                        )
+
+            currentState = currentState | cognitiveState
+
+            occupiedBwPerIteration.append(np.sum(currentState) * self.cfg.BIN_SIZE)
+
+            # Update bin ownership
+            self.updateBinOwnership(
+                binOwnership=binOwnership,
+                staticState=staticState,
+                cognitiveAgents=cognitiveAgents,
+                staticDataPresent=staticDataPresent
+            )
+
+            # Collect labeled/observation states for visualization
+            if (eval_mode and i >= iterations-self.cfg.SPECTRUM_SAMPLE_SIZE):
+                allStates.append(
+                    self.build_labeled_state(
+                        staticState=environmentalState,
+                        listOfAgents=cognitiveAgents,
+                        binOwnership=binOwnership,
+                        staticDataPresent=staticDataPresent
+                    )
+                )
+
+                observationStates.append(
+                    self.build_observation_state(
+                        staticState=environmentalState,
+                        listOfAgents=cognitiveAgents,
+                        iteration=i,
+                        staticDataPresent=staticDataPresent
+                    )
+                )
+
+            # Measure largest available spectrum gap
+            deadSpaceInterval = self.getLargestDeadSpaceInterval(currentState)
+
+            if deadSpaceInterval is None:
+                deadspace.append(0)
+            else:
+                deadspace.append(
+                    (deadSpaceInterval[1] - deadSpaceInterval[0])
+                    * self.cfg.BIN_SIZE
+                )
+
+            # Calculate rewards
             Rewards.computeRewardsForAgents(
-                cognitiveAgents=allCogAgents,
+                cognitiveAgents=cognitiveAgents,
                 binOwnership=binOwnership,
                 config=self.cfg,
-                startingFrequency=startingFrequency
+                staticDataPresent=staticDataPresent
             )
+
+            # Store next observation for each cognitive agent
+            for agent in cognitiveAgents:
+                prevStateWithoutAgent = staticState.copy()
+
+                if self.cfg.MULTI_AGENT:
+                    for agent2 in cognitiveAgents:
+                        if agent != agent2 and agent2.isTransmitting:
+                            prevStateWithoutAgent = self.updateStateInterval(
+                                prevStateWithoutAgent,
+                                agent2.currentAction
+                            )
+                if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, SAAAgent):
+                    snapshot_idx = (
+                        i - agent.startIndex
+                    ) % self.cfg.ITERATIONS_PER_PULSE
+                    offset_idx = min(
+                        snapshot_idx * agent.observationCenterCount
+                        // self.cfg.ITERATIONS_PER_PULSE,
+                        agent.observationCenterCount - 1
+                    )
+                    observation = self.get_observation_window(
+                        prevStateWithoutAgent,
+                        agent,
+                        offset_idx
+                    )
+                    agent.lastPulseStates.append(observation)
+                else:
+                    agent.lastPulseStates.append(prevStateWithoutAgent)
+
+            # Update agents only during training
+            if not eval_mode:
+                for agent in cognitiveAgents:
+                    agent.storeAndUpdate()
+
+        # End of segment
+        for agent in cognitiveAgents:
+            if hasattr(agent, "endEpisode"):
+                agent.endEpisode()
+
+        return {
+            "recording": recordingName,
+            "segment_type": segment_type,
+            "startingFrequency": startingFrequency,
+            "iterations": iterations,
+            "occupiedBandwidth": np.asarray(occupiedBwPerIteration),
+            "deadspace": np.asarray(deadspace),
+            "allStates": allStates,
+            "observationStates": observationStates,
+        }
+
+    def combine_evaluation_results(self, individual_results):
+        names = list(individual_results.keys())
+
+        occupied = [
+            individual_results[name]["occupiedBandwidth"]
+            for name in names
+        ]
+
+        deadspace = [
+            individual_results[name]["deadspace"]
+            for name in names
+        ]
+
+        # Equal importance for each recording.
+        macro_occupied = np.mean([np.mean(x) for x in occupied])
+        macro_deadspace = np.mean([np.mean(x) for x in deadspace])
+
+        # Each snapshot contributes equally.
+        combined_occupied = np.concatenate(occupied)
+        combined_deadspace = np.concatenate(deadspace)
+
+        return {
+            "recordings": names,
+            "macro": {
+                "meanOccupiedBandwidth": macro_occupied,
+                "meanDeadspace": macro_deadspace,
+            },
+            "sampleWeighted": {
+                "meanOccupiedBandwidth": np.mean(combined_occupied),
+                "meanDeadspace": np.mean(combined_deadspace),
+            },
+            "timeSeries": {
+                "occupiedBandwidth": combined_occupied,
+                "deadspace": combined_deadspace,
+            },
+        }
+
+    def save_multi_recording_results(
+        self,
+        individual_results,
+        combined_results
+    ):
+        rows = []
+
+        # Individual evaluation results.
+        for name, result in individual_results.items():
+            rows.append({
+                "Recording": name,
+                "Evaluation Snapshots": result["iterations"],
+                "Mean Occupied BW": np.mean(result["occupiedBandwidth"]),
+                "Mean Deadspace": np.mean(result["deadspace"]),
+                "Result Type": "Individual",
+            })
+
+        # Macro average.
+        rows.append({
+            "Recording": "Combined (Macro)",
+            "Evaluation Snapshots": sum(
+                result["iterations"]
+                for result in individual_results.values()
+            ),
+            "Mean Occupied BW":
+                combined_results["macro"]["meanOccupiedBandwidth"],
+            "Mean Deadspace":
+                combined_results["macro"]["meanDeadspace"],
+            "Result Type": "Equal-weight average",
+        })
+
+        # Sample-weighted average.
+        rows.append({
+            "Recording": "Combined (Sample Weighted)",
+            "Evaluation Snapshots": sum(
+                result["iterations"]
+                for result in individual_results.values()
+            ),
+            "Mean Occupied BW":
+                combined_results["sampleWeighted"]["meanOccupiedBandwidth"],
+            "Mean Deadspace":
+                combined_results["sampleWeighted"]["meanDeadspace"],
+            "Result Type": "Sample-weighted average",
+        })
+
+        dfs = []
+        dfs.append((pd.DataFrame(rows), "Multi-Recording Results"))
+
+        # Save the individual time-series data as well.
+        time_series_rows = []
+
+        for name, result in individual_results.items():
+            for i, (occupied, deadspace) in enumerate(zip(
+                result["occupiedBandwidth"],
+                result["deadspace"]
+            )):
+                time_series_rows.append({
+                    "Recording": name,
+                    "Iteration": i,
+                    "Occupied BW": occupied,
+                    "Deadspace": deadspace,
+                })
+
+            dfs.append((pd.DataFrame(time_series_rows), "Evaluation Time Series"))
+            self.saveToExcelFile(dfs, self.cfg.OUTPUT_DIR, self.cfg.OUTPUT_FILE)
+        
+    def saveToExcelFile(self, dfs, output_dir, output_file):
+        if output_dir:
+            os.makedirs(output_dir, exist_ok=True)
+
+        base, ext = os.path.splitext(output_file)
+        i = 1
+        while True:
+            try:
+                file_exists = os.path.exists(output_file)
+                writer_kwargs = {
+                    "engine": "openpyxl",
+                    "mode": "a" if file_exists else "w",
+                }
+                if file_exists:
+                    writer_kwargs["if_sheet_exists"] = "replace"
+                with pd.ExcelWriter(output_file, **writer_kwargs) as writer:
+                    for df, sheetName in dfs:
+                        df.to_excel(
+                            writer,
+                            sheet_name=sheetName,
+                            index=False
+                        )
+                print(f"\nSaved to {output_file}")
+                break
+            except PermissionError:
+                output_file = f"{base}_{i}{ext}"
+                i += 1
+
+    def _configure_recording_frequency(self, cognitiveAgents, startingFreq):
+        for agent in cognitiveAgents:
+            agent.startingFrequency = startingFreq
+
+    def run(self):
+        # 1. Load and split all recordings.
+        datasets = self.load_all_recordings()
+        allStates = []
+        observationStates = []
+
+        if not datasets:
+            raise RuntimeError("No recordings were loaded.")
+
+        first_dataset = next(iter(datasets.values()))
+
+        # 2. Initialize cognitive agents once.
+        self.cfg.EVAL_MODE = False
+
+        cognitiveAgents = self.initializeCognitiveAgents(first_dataset["startingFrequency"])
+
+        # 3. Create shuffled temporal training blocks.
+        training_schedule = self.make_training_schedule(datasets)
+
+        print("\n" + "=" * 70)
+        print("TRAINING ACROSS RECORDINGS")
+        print("=" * 70)
+
+        for block_idx, block in enumerate(training_schedule):
+            print(
+                f"\nTraining block {block_idx + 1}/{len(training_schedule)} "
+                f"| Recording: {block['name']} "
+                f"| Samples: {len(block['states']):,}"
+            )
+
+            self._prepare_agents_for_segment(
+                cognitiveAgents,
+                eval_mode=False
+            )
+
+            self._configure_recording_frequency(
+                cognitiveAgents,
+                block["startingFrequency"]
+            )
+
+            self.run_recording_segment(
+                realData=block["states"],
+                recordingName=block["name"],
+                startingFrequency=block["startingFrequency"],
+                cognitiveAgents=cognitiveAgents,
+                eval_mode=False,
+                segment_type="train",
+                allStates=allStates,
+                observationStates=observationStates,
+                sample_start=0,
+                global_offset=0
+            )
+
+        # 4. Finish training.
+        print("\n" + "=" * 70)
+        print("TRAINING COMPLETE")
+        print("=" * 70)
+
+        for agent in cognitiveAgents:
+            if hasattr(agent, "finishTraining"):
+                agent.finishTraining()
+
+            agent.setEvalMode()
+
+        self.cfg.EVAL_MODE = True
+
+        # 5. Evaluate each held-out recording independently.
+        individual_results = {}
+
+        print("\n" + "=" * 70)
+        print("INDIVIDUAL EVALUATION")
+        print("=" * 70)
+        total_eval_snapshots = sum(len(dataset["test"]) for dataset in datasets.values())
+        sample_start=total_eval_snapshots-self.cfg.SPECTRUM_SAMPLE_SIZE
+        global_offset = 0
+
+        test_set_results = []
+
+        for name, dataset in datasets.items():
+            print(f"\nEvaluating recording: {name}")
+            test_set_results.append((name, len(dataset["test"])))
+            self._prepare_agents_for_segment(cognitiveAgents, eval_mode=True)
+            self._configure_recording_frequency(cognitiveAgents, dataset["startingFrequency"])
+
+            result = self.run_recording_segment(
+                realData=dataset["test"],
+                recordingName=name,
+                startingFrequency=dataset["startingFrequency"],
+                cognitiveAgents=cognitiveAgents,
+                eval_mode=True,
+                segment_type="test",
+                allStates=allStates,
+                observationStates=observationStates,
+                sample_start=sample_start,
+                global_offset=global_offset
+            )
+
+            individual_results[name] = result
+            global_offset += len(dataset["test"])
+
+        # 6. Aggregate results.
+        combined_results = self.combine_evaluation_results(individual_results)
+
+        # 7. Save results.
+        self.save_multi_recording_results(
+            individual_results=individual_results,
+            combined_results=combined_results
+        )
+
+        print("\nMulti-recording experiment complete.")
+
+        self.producePlots(cognitiveAgents, allStates, observationStates, test_set_results)
+
+        return individual_results, combined_results
+
+    # def run(self):
+    #     currentState = staticState = cognitiveState = self.initState()
+    #     occupiedBwPerIteration = []
+    #     spectrumSampleSize=self.cfg.SPECTRUM_SAMPLE_SIZE
+    #     allStates = []
+    #     observationStates = []
+    #     deadspace = [] # MHz
+    #     torch.Generator(device=self.cfg.DEVICE).manual_seed(self.cfg.SEED)
+    #     self.cfg.SEED += 1
+        
+    #     realDataFilename = self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE]
+    #     storedStateFile = self.cfg.STORED_STATE_MAP[realDataFilename]
+    #     startingFrequency = self.cfg.STARTING_FREQUENCY_MAP[storedStateFile]
+
+    #     if not self.cfg.SIM_MODE and not os.path.exists(storedStateFile) and not os.path.exists(realDataFilename):
+    #         print(f"Warning: files not found -> {storedStateFile} -> {realDataFilename}")
+    #         self.cfg.SIM_MODE = True
+        
+    #     # If precomputed file exists, just load it
+    #     if not self.cfg.SIM_MODE:
+    #         if os.path.exists(storedStateFile):
+    #             npz = np.load(storedStateFile)
+    #             realData = npz["states"]  # shape (num_samples, fftSize), dtype=bool
+    #             print("Loaded precomputed states:", realData.shape)
+    #         else:
+    #             realData = []
+    #             sp = SignalProcessor(self.cfg)
+    #             with open(realDataFilename, "rb") as f:
+    #                 while True:
+    #                     state = sp.compute_state_from_file(f)
+    #                     if state is None:
+    #                         break
+    #                     realData.append(state)
+                
+    #             realData = np.stack(realData)  # (num_samples, fftSize)
+                
+    #             # Save for future reuse
+    #             np.savez_compressed(storedStateFile, states=realData)
+    #             print("Saved precomputed states:", realData.shape)
+
+    #     iterations = self.cfg.ITERATIONS if self.cfg.SIM_MODE else realData.shape[0]
+    #     timestep = pulseWidth = 10.24
+    #     iterationsInPulse = int(self.cfg.PRI / timestep)
+
+    #     staticAgents = self.initializeStaticAgents() # Static Agents For Simulating Environment
+    #     cognitiveAgents = self.initializeCognitiveAgents(iterationsInPulse, startingFrequency)
+        
+    #     binOwnership = np.zeros(self.cfg.FFT_SIZE, dtype=np.int8) # 0=unowned, 1=staticOwner, 2+=cogUser
+
+    #     spectrumSampleStartWindow = self.cfg.SPECTRUM_SAMPLE_SIZE
+    #     spectrumSampleMiddleStart = (iterations // 2) - (self.cfg.SPECTRUM_SAMPLE_SIZE // 2)
+    #     spectrumSampleMiddleEnd = (iterations // 2) + (self.cfg.SPECTRUM_SAMPLE_SIZE // 2)
+    #     spectrumSampleEndStart = iterations - self.cfg.SPECTRUM_SAMPLE_SIZE
+
+    #     staticDataPresent = len(staticAgents) > 0 or not self.cfg.SIM_MODE
+
+    #     # main loop
+    #     for i in range(iterations): # 1 = 12.8 microseconds
+    #         if not self.cfg.EVAL_MODE and i == int(iterations * self.cfg.EVAL_SPLIT):
+    #             self.cfg.EVAL_MODE = True
+    #             for agent in cognitiveAgents:
+    #                 agent.setEvalMode()
+                    
+    #         if i % 100_000 == 0:
+    #             print(int(i/1000), "K iterations completed.")
             
-            if not self.cfg.EVAL_MODE and i > 0 and len(lastPulseStates) > 0 and len(lastPulseStates[0]) == iterationsInPulse: # every 204.8 usec
-                # Update PPO Agents
-                for ppoAgent in ppoAgents:
-                    if len(ppoAgent.allRewards) > 0 and len(ppoAgent.pulseRewards) == 0:
-                        ppoAgent.store_reward(
-                            reward=ppoAgent.allRewards[-1],
-                            done=False
-                        )
-                        ppoAgent.update()
-                # Update DQN Agents
-                for dqnAgent in dqnAgents:
-                    if len(dqnAgent.allRewards) > 0 and len(dqnAgent.pulseRewards) == 0:
-                        dqnAgent.buffer.push(
-                            dqnAgent.state_t,
-                            dqnAgent.action_idx,
-                            dqnAgent.allRewards[-1],
-                            currentState.astype(np.float32),
-                            False
-                        )
-                        dqnAgent.train_step()
-                # Update M-FOS Agents  
-                for mfosAgent in mfosAgents:
-                    if len(mfosAgent.allRewards) > 0 and len(mfosAgent.pulseRewards) == 0:
-                        mfosAgent.record_reward(reward=mfosAgent.allRewards[-1])
-                        mfosAgent.update()
 
-                # Update DPG Agents:
-                for dpgAgent in dpgAgents:
-                    if len(dpgAgent.allRewards) > 0 and len(dpgAgent.pulseRewards) == 0:
-                        dpgAgent.buffer.push(
-                            dpgAgent.state_t,
-                            dpgAgent.lastAction,
-                            dpgAgent.allRewards[-1],
-                            currentState.astype(np.float32),
-                            False
-                        )
+    #         # Generate actions for agents
+    #         for agent in cognitiveAgents:
+    #             if len(agent.lastPulseStates) == agent.iterationsPerPulse:
+    #                 if i % agent.iterationsPerAction == agent.startIndex: # every 204.8 usec
+    #                     agent.selectAction(eval_mode=self.cfg.EVAL_MODE, obs_only=False)
+    #                     agent.storeAction(agent.curActionAsCenterFreqBW())
+    #                 elif i % agent.iterationsPerPulse == agent.startIndex and not agent.currentAction == None:
+    #                     agent.selectAction(eval_mode=self.cfg.EVAL_MODE, obs_only=True)
+    #                     agent.storeAction(agent.curActionAsCenterFreqBW())
+    #                 elif i % agent.iterationsPerPulse == ((agent.startIndex+1) % agent.iterationsPerPulse): # Pulse lasts one iteration, then listens for PRI duration
+    #                     agent.isTransmitting = False
 
-                        dpgAgent.train_step()
-                
-                # Update Ablated M-FOS Agents  
-                for ablatedMfosAgent in ablatedMFOSAgents:
-                    if len(ablatedMfosAgent.allRewards) > 0 and len(ablatedMfosAgent.pulseRewards) == 0:
-                        ablatedMfosAgent.record_reward(reward=ablatedMfosAgent.allRewards[-1])
-                        ablatedMfosAgent.update()
 
-            if not self.cfg.EVAL_MODE:
-                if i % (iterationsInPulse * 1000) == 0:
-                    for dqnAgent in dqnAgents:
-                        dqnAgent.target.load_state_dict(dqnAgent.policy.state_dict())
-                
-                if i % (self.cfg.CPI_LEN * iterationsInPulse * 8) == 0 and i > 0:
-                    for mfosAgent in mfosAgents:
+    #         # Static Agent Actions. Simulate frequency changes
+    #         currentState = self.initState()
+    #         for staticAgent in staticAgents:
+    #             staticAgent.iterateCurrentAction()
+    #             currentState = self.updateStateInterval(currentState, staticAgent.currentAction)
+            
+    #         if self.cfg.SIM_MODE == False: # Use real Data
+    #             currentState = currentState | realData[i%len(realData)]
 
-                        mfosAgent.finish_individual()
+    #         environmentalState = currentState.copy()
+                        
+    #         staticState = currentState.copy()
 
-                        # 2️⃣ If generation complete → evolve
-                        if mfosAgent.is_generation_complete():
-                            best = np.argmax(mfosAgent.fitness)
-                            print("Best genome:", mfosAgent.population[best].genome)
-                            print(f"Evolving MFOS Agent {idx+1} population...")
-                            mfosAgent.evolve()
+    #         cognitiveState = self.initState()
+    #         # Update state
+    #         if self.cfg.MULTI_AGENT:
+    #             for agent in cognitiveAgents:
+    #                 if agent.isTransmitting:
+    #                     cognitiveState = self.updateStateInterval(cognitiveState, agent.currentAction)
+    #         currentState = currentState | cognitiveState
+    #         occupiedBwPerIteration.append(np.sum(currentState) * self.cfg.BIN_SIZE)
+            
+    #         self.updateBinOwnership(
+    #             binOwnership=binOwnership, 
+    #             staticState=staticState, 
+    #             cognitiveAgents=cognitiveAgents,
+    #             staticDataPresent=staticDataPresent
+    #         )
+    #         # Only build labeled state during sampling period
+    #         if (
+    #             i < spectrumSampleStartWindow 
+    #             or (spectrumSampleMiddleStart <= i < spectrumSampleMiddleEnd)
+    #             or i >= spectrumSampleEndStart
+    #         ): 
+    #             allStates.append(self.build_labeled_state(
+    #                 staticState=environmentalState,
+    #                 listOfAgents=cognitiveAgents,
+    #                 binOwnership=binOwnership,
+    #                 staticDataPresent=staticDataPresent
+    #             ))
+    #             observationStates.append(self.build_observation_state(
+    #                 staticState=environmentalState,
+    #                 listOfAgents=cognitiveAgents,
+    #                 iteration=i,
+    #                 iterationsInPulse=iterationsInPulse,
+    #                 staticDataPresent=staticDataPresent
+    #             ))
+    #         deadSpaceInterval = self.getLargestDeadSpaceInterval(currentState)
+    #         if deadSpaceInterval == None:
+    #             deadspace.append(0)
+    #         else: 
+    #             deadspace.append((deadSpaceInterval[1] - deadSpaceInterval[0]) * self.cfg.BIN_SIZE)
+            
 
-        liveData = None
+    #         # Compute reward for cognitive agents
+    #         Rewards.computeRewardsForAgents(
+    #             cognitiveAgents=cognitiveAgents,
+    #             binOwnership=binOwnership,
+    #             config=self.cfg,
+    #             staticDataPresent=staticDataPresent
+    #         )
 
-        for agent in allCogAgents:
+            
+    #         # store new state space without the active agents action
+    #         for agent in cognitiveAgents:
+    #             prevStateWithoutAgent = staticState.copy()
+    #             if self.cfg.MULTI_AGENT:
+    #                 for agent2 in cognitiveAgents:
+    #                     if agent != agent2 and agent2.isTransmitting:
+    #                         prevStateWithoutAgent = self.updateStateInterval(prevStateWithoutAgent, agent2.currentAction)
+    #             if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, SAAAgent):
+    #                 snapshot_idx = (i - agent.startIndex) % iterationsInPulse
+    #                 offset_idx = min(
+    #                     snapshot_idx * agent.observationCenterCount // iterationsInPulse,
+    #                     agent.observationCenterCount-1
+    #                 )
+    #                 observation = self.get_observation_window(prevStateWithoutAgent, agent, offset_idx)
+    #                 agent.lastPulseStates.append(observation)
+    #             else:
+    #                 agent.lastPulseStates.append(prevStateWithoutAgent)
+
+    #         # Update agents
+    #         if not self.cfg.EVAL_MODE: # every 204.8 usec
+    #             for agent in cognitiveAgents:
+    #                 agent.storeAndUpdate()
+
+    #     realData = None
+    def producePlots(self, cognitiveAgents, allStates, observationStates, test_set_results):
+        staticDataPresent = not self.cfg.SIM_MODE or any(self.cfg.AGENTS["static"].values())
+        for agent in cognitiveAgents:
             self.generate_range_doppler_map(
                 agent=agent,
                 target_range_m=1040,
                 target_velocity_mps=10,
-                cpi_start=int(len(agent.allActions)*self.cfg.EVAL_SPLIT)
+                cpi_start=int(len(agent.allActions)*self.cfg.TRAIN_SPLIT)
             )
 
         if self.cfg.AUTO_SAVE_LATEST:
-            save_agents(allCogAgents, self.cfg.CHECKPOINT_DIR)
+            save_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR)
 
         # Print Cumulative Rewards
         cumulativeRewardString = "Cumulative Evaluation Reward:"
-        for randomStartAgent in range(numRandomStartAgents):
-            print("Random Start Agent", randomStartAgent+1 if randomStartAgent > 0 else "", cumulativeRewardString, sum(randomStartAgents[randomStartAgent].allRewards[int(len(randomStartAgents[randomStartAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-        for saaAgent in range(numSaaAgents):
-            print("SAA Agent", saaAgent+1 if saaAgent > 0 else "", cumulativeRewardString, sum(saaAgents[saaAgent].allRewards[int(len(saaAgents[saaAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-        for ppoAgent in range(numPpoAgents):
-            print("PPO Agent", ppoAgent+1 if ppoAgent > 0 else "", cumulativeRewardString, sum(ppoAgents[ppoAgent].allRewards[int(len(ppoAgents[ppoAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-        for dqnAgent in range(numDqnAgents):
-            print("DQN Agent", dqnAgent+1 if dqnAgent > 0 else "", cumulativeRewardString, sum(dqnAgents[dqnAgent].allRewards[int(len(dqnAgents[dqnAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-        for mfosAgent in range(numMfosAgents):
-            print("M-FOS Agent", mfosAgent+1 if mfosAgent > 0 else "", cumulativeRewardString, sum(mfosAgents[mfosAgent].allRewards[int(len(mfosAgents[mfosAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-        for dpgAgent in range(numDpgAgents):
-            print("DPG Agent", dpgAgent+1 if dpgAgent > 0 else "", cumulativeRewardString, sum(dpgAgents[dpgAgent].allRewards[int(len(dpgAgents[dpgAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-        for ablatedMFOSAgent in range(numAblatedMfosAgents):
-            print("Ablated M-FOS Agent", ablatedMFOSAgent+1 if ablatedMFOSAgent > 0 else "", cumulativeRewardString, sum(ablatedMFOSAgents[ablatedMFOSAgent].allRewards[int(len(ablatedMFOSAgents[ablatedMFOSAgent].allRewards)*self.cfg.EVAL_SPLIT):]))
-                
+        for agent, class_name, class_index in self.enumerate_agents_by_class(cognitiveAgents):
 
-        # Spectrum Usage and collisions per agent over time 
-        states_list, alphas_list = zip(*allStates)
-        stateMatrix = np.stack(states_list)
-        alphaMatrix = np.stack(alphas_list)
+            eval_start = int(len(agent.allRewards) * self.cfg.TRAIN_SPLIT)
+            rewards = agent.allRewards[eval_start:]
 
-        colors = []
-        colorCount = numRandomStartAgents + numSaaAgents + numPpoAgents + numDqnAgents + numMfosAgents + numDpgAgents + numAblatedMfosAgents + 3
+            print(
+                f"{class_name} {class_index}"
+                f"{cumulativeRewardString} {sum(rewards)}"
+            )
 
-        cmap = self.build_agent_colormap(colorCount)
-        bounds = []
-        for i in range(colorCount+1):
-            bounds.append(i)
+        prevDatasetsActionCount = 0
+        datasetActionCounts = []
+        for loopCount, (datasetname, datasetLen) in enumerate(test_set_results):
+            datasetActionCount = int(datasetLen // self.cfg.ITERATIONS_PER_PULSE)
+            datasetActionCounts.append((datasetname, datasetActionCount))
+            self.outputResults(cognitiveAgents, allStates, observationStates, staticDataPresent,
+                               loopCount, datasetname, datasetActionCount, prevDatasetsActionCount, 
+                               False)
+            prevDatasetsActionCount += datasetActionCount
+        self.outputResults(cognitiveAgents, allStates, observationStates, staticDataPresent,
+                           -1, "Combined Datasets", prevDatasetsActionCount, 0, True, datasetActionCounts)
+        # # Spectrum Usage and collisions per agent over time 
+        # states_list, alphas_list = zip(*allStates)
+        # stateMatrix = np.stack(states_list)
+        # alphaMatrix = np.stack(alphas_list)
 
-        norm = BoundaryNorm(bounds, cmap.N)
-        ticks = []
-        for i in range(colorCount):
-            ticks.append(i+0.5)
-        plt.ion()
-        plt.figure(figsize=(14,14))
-        im = plt.imshow(
-            stateMatrix,
-            aspect="auto",
-            origin="lower",
-            cmap=cmap,
-            norm=norm,
-            alpha=alphaMatrix
+        # colorCount = len(cognitiveAgents) + 2 # Free + Collision
+        # if staticDataPresent:
+        #     colorCount += 1
+        # cmap = self.build_agent_colormap(colorCount)
+
+        # bounds = [i - 0.5 for i in range(colorCount + 1)]
+        # norm = BoundaryNorm(bounds, cmap.N)
+
+        # plt.figure(figsize=(14,14))
+        # im = plt.imshow(
+        #     stateMatrix,
+        #     aspect="auto",
+        #     origin="lower",
+        #     cmap=cmap,
+        #     norm=norm,
+        #     alpha=alphaMatrix,
+        #     interpolation="nearest"
+        # )
+        # im.format_cursor_data = lambda _: ""
+        # if self.cfg.SIM_MODE:
+        #     plt.xlabel("Frequency Bin (Simulated 2.4-2.5 GHz)")
+        # else:
+        #     plt.xlabel("Frequency Bin (" + ("2.4-2.5" if self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE] == './Data/spectrum_245ghz.dat' or self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE] == './Data/union_spectrum_245ghz.dat' else "2.59-2.69") + "GHz)")
+        # plt.ylabel(f"Time Step (1 time step = {self.cfg.TIMESTEP_US} usec)")
+        # sample = self.cfg.SPECTRUM_SAMPLE_SIZE
+
+        # iterations=len(agent.allActions)*20
+        # spectrumSampleMiddleStart = (iterations // 2) - (self.cfg.SPECTRUM_SAMPLE_SIZE // 2)
+        # spectrumSampleEndStart = iterations - self.cfg.SPECTRUM_SAMPLE_SIZE
+
+        # def y_formatter(y, pos):
+        #     if y < 0:
+        #         return ""
+
+        #     if y < sample:
+        #         return f"{int(y):,}"
+        #     elif y < 2 * sample:
+        #         return f"{int(spectrumSampleMiddleStart + (y - sample)):,}"
+        #     elif y < 3 * sample:
+        #         return f"{int(spectrumSampleEndStart + (y - 2 * sample)):,}"
+        #     else:
+        #         return ""
+        # ax = plt.gca()
+        # ax.yaxis.set_major_formatter(FuncFormatter(y_formatter))
+
+        # # Divider lines
+        # ax.axhline(sample - 0.5, color="black", linewidth=2)
+        # ax.axhline(2 * sample - 0.5, color="black", linewidth=2)
+
+        
+        # plt.title(f"Spectrum Occupancy Over Time (First, Middle, and Last {self.cfg.SPECTRUM_SAMPLE_SIZE} time steps)")
+        # cbar = plt.colorbar(im)
+        # cbar.set_ticks(range(colorCount))
+        # tickLabels = []
+        # tickLabels.append("Free")
+        # # One color for all static agents
+        
+        # if staticDataPresent:
+        #     tickLabels.append("Static Agents")
+        # for agent, class_name, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+        #     tickLabels.append(f"{class_name} {class_index}")
+        # tickLabels.append("Collision")
+
+        # cbar.ax.set_yticklabels(tickLabels)
+        # plt.tight_layout()
+        # self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_occupancy.png")
+
+
+        # # Agent Observation / Transmission Map
+        # if self.cfg.LIMIT_OBSERVATION:
+        #     obs_states_list, obs_alphas_list = zip(*observationStates)
+
+        #     observationMatrix = np.stack(obs_states_list)
+        #     observationAlphaMatrix = np.stack(obs_alphas_list)
+
+        #     colorCount = (
+        #         len(cognitiveAgents)
+        #         + 1 # Free
+        #     )
+        #     if staticDataPresent:
+        #         colorCount += 1
+
+        #     cmap = self.build_agent_colormap(colorCount)
+
+        #     bounds = [i - 0.5 for i in range(colorCount + 1)]
+        #     norm = BoundaryNorm(bounds, cmap.N)
+
+        #     plt.figure(figsize=(14, 14))
+
+        #     im = plt.imshow(
+        #         observationMatrix,
+        #         aspect="auto",
+        #         origin="lower",
+        #         cmap=cmap,
+        #         norm=norm,
+        #         alpha=observationAlphaMatrix,
+        #         interpolation="nearest"
+        #     )
+
+        #     im.format_cursor_data = lambda _: ""
+
+        #     if self.cfg.SIM_MODE:
+        #         plt.xlabel("Frequency Bin (Simulated 2.4-2.5 GHz)")
+        #     else:
+        #         plt.xlabel(
+        #             "Frequency Bin (" + ("2.4-2.5"
+        #                 if self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE] in (
+        #                     "./Data/spectrum_245ghz.dat",
+        #                     "./Data/union_spectrum_245ghz.dat"
+        #                 )
+        #                 else "2.59-2.69"
+        #             ) + " GHz)"
+        #         )
+
+        #     plt.ylabel(f"Time Step (1 time step = {self.cfg.TIMESTEP_US} usec)")
+        #     plt.title(
+        #         f"Agent Observation Windows and Transmissions "
+        #         f"(First, Middle, and Last {self.cfg.SPECTRUM_SAMPLE_SIZE} time steps)"
+        #     )
+        #     ax = plt.gca()
+        #     ax.yaxis.set_major_formatter(FuncFormatter(y_formatter))
+
+        #     # Divider lines
+        #     ax.axhline(sample - 0.5, color="black", linewidth=2)
+        #     ax.axhline(2 * sample - 0.5, color="black", linewidth=2)
+
+        #     cbar = plt.colorbar(im)
+        #     cbar.set_ticks(range(colorCount))
+
+        #     tickLabels = ["Empty"]
+            
+        #     if staticDataPresent:
+        #         tickLabels.append("Static Agents")
+        #     for agent, class_name, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+        #         tickLabels.append(f"{class_name} {class_index}")
+
+        #     cbar.ax.set_yticklabels(tickLabels)
+
+        #     plt.tight_layout()
+        #     self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_observations.png")
+
+    def addDatasetMarkers(self, ax, datasetActionCounts, trainLength):
+        if not datasetActionCounts:
+            return
+
+        # Training/evaluation boundary
+        ax.axvline(
+            x=trainLength,
+            color="black",
+            linestyle="--",
+            linewidth=1.5,
+            label="Training / Evaluation",
+            zorder=5
         )
-        im.format_cursor_data = lambda _: ""
-        if self.cfg.SIM_MODE:
-            plt.xlabel("Frequency Bin (Simulated 2.4-2.5 GHz)")
-        else:
-            plt.xlabel("Frequency Bin (" + ("2.4-2.5" if liveDataFilename == './Data/spectrum_245ghz.dat' or liveDataFilename == './Data/union_spectrum_245ghz.dat' else "2.59-2.69") + "GHz)")
-        plt.ylabel(f"Time Step (1 time step = {timestep} usec)")
 
-        sample = self.cfg.SPECTRUM_SAMPLE_SIZE
+        currentPosition = trainLength
 
-        def y_formatter(y, pos):
-            if y < 0:
-                return ""
+        for datasetName, actionCount in datasetActionCounts:
+            datasetStart = currentPosition
+            datasetEnd = datasetStart + actionCount
 
-            if y < sample:
-                return f"{int(y):,}"
-            elif y < 2 * sample:
-                return f"{int(spectrumSampleMiddleStart + (y - sample)):,}"
-            elif y < 3 * sample:
-                return f"{int(spectrumSampleEndStart + (y - 2 * sample)):,}"
-            else:
-                return ""
-        ax = plt.gca()
-        ax.yaxis.set_major_formatter(FuncFormatter(y_formatter))
+            midpoint = (datasetStart + datasetEnd) / 2
 
-        # Divider lines
-        ax.axhline(sample - 0.5, color="black", linewidth=2)
-        ax.axhline(2 * sample - 0.5, color="black", linewidth=2)
+            ax.text(
+                midpoint,
+                1.025,
+                datasetName,
+                transform=ax.get_xaxis_transform(),
+                ha="center",
+                va="bottom",
+                fontsize=12,
+                fontweight="bold",
+                bbox=dict(
+                    facecolor="white",
+                    edgecolor="none",
+                    alpha=0.85,
+                    pad=2
+                ),
+                clip_on=False
+            )
 
-        plt.title(f"Spectrum Occupancy Over Time (Last {spectrumSampleSize} time steps)")
-        cbar = plt.colorbar(ticks=ticks)
-        tickLabels = []
-        tickLabels.append("Free")
-        # One color for all static agents
-        tickLabels.append("Static Agents")
-        for randomStartAgent in range(numRandomStartAgents):
-            tickLabels.append("Random Start Agent " + (str(randomStartAgent + 1) if randomStartAgent > 0 else ""))  
-        for saaAgent in range(numSaaAgents):
-            tickLabels.append("SAA " + (str(saaAgent + 1) if saaAgent > 0 else ""))
-        for ppoAgent in range(numPpoAgents):
-            tickLabels.append("PPO " + (str(ppoAgent + 1) if ppoAgent > 0 else ""))
-        for dqnAgent in range(numDqnAgents):
-            tickLabels.append("DQN " + (str(dqnAgent + 1) if dqnAgent > 0 else ""))
-        for mfosAgent in range(numMfosAgents):
-            tickLabels.append("M-FOS " + (str(mfosAgent + 1) if mfosAgent > 0 else ""))
-        for dpgAgent in range(numDpgAgents):
-            tickLabels.append("DPG " + (str(dpgAgent + 1) if dpgAgent > 0 else ""))
-        for ablatedMfosAgent in range(numAblatedMfosAgents):
-            tickLabels.append("Ablated M-FOS  " + (str(ablatedMfosAgent + 1) if ablatedMfosAgent > 0 else ""))
-        tickLabels.append("Collision")
+            currentPosition = datasetEnd
 
-        cbar.ax.set_yticklabels(tickLabels)
-        plt.tight_layout()
+            ax.axvline(
+                x=currentPosition,
+                color="dimgray",
+                linestyle=":",
+                linewidth=2.0,
+                alpha=0.9,
+                zorder=5
+            )
+
+    def outputResults(self, cognitiveAgents, allStates, observationStates, staticDataPresent,
+                      datasetIndex, datasetName, datasetActionCount, prevDatasetsActionCount,
+                      generatePlots, datasetActionCounts=None):
+        if datasetIndex > -1:
+            # Spectrum usage and collisions over evaluation samples
+            state_start = datasetIndex * self.cfg.SPECTRUM_SAMPLE_SIZE
+            state_end = (datasetIndex + 1) * self.cfg.SPECTRUM_SAMPLE_SIZE
+            if allStates[state_start:state_end]:
+                states_list, alphas_list = zip(*allStates[state_start:state_end])
+
+                stateMatrix = np.stack(states_list)
+                alphaMatrix = np.stack(alphas_list)
+
+                colorCount = len(cognitiveAgents) + 2  # Free + Collision
+
+                if staticDataPresent:
+                    colorCount += 1
+
+                cmap = self.build_agent_colormap(colorCount)
+
+                bounds = [i - 0.5 for i in range(colorCount + 1)]
+                norm = BoundaryNorm(bounds, cmap.N)
+
+                plt.figure(figsize=(14, 14))
+
+                im = plt.imshow(
+                    stateMatrix,
+                    aspect="auto",
+                    origin="lower",
+                    cmap=cmap,
+                    norm=norm,
+                    alpha=alphaMatrix,
+                    interpolation="nearest"
+                )
+
+                im.format_cursor_data = lambda _: ""
+
+                if self.cfg.SIM_MODE:
+                    plt.xlabel("Frequency Bin (Simulated 2.4-2.5 GHz)")
+                else:
+                    plt.xlabel(
+                        "Frequency Bin (" + (
+                            "2.4-2.5"
+                            if self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE] in (
+                                "./Data/spectrum_245ghz.dat",
+                                "./Data/union_spectrum_245ghz.dat"
+                            )
+                            else "2.59-2.69"
+                        ) + " GHz)"
+                    )
+
+                plt.ylabel(f"Evaluation Time Step (1 time step = {self.cfg.TIMESTEP_US} usec)")
+                plt.title(f"Spectrum Occupancy Over Time ({self.cfg.SPECTRUM_SAMPLE_SIZE:,} Evaluation Samples)")
+
+                cbar = plt.colorbar(im)
+                cbar.set_ticks(range(colorCount))
+
+                tickLabels = ["Free"]
+
+                if staticDataPresent:
+                    tickLabels.append("Static Agents")
+
+                for agent, class_name, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+                    tickLabels.append(f"{class_name} {class_index}")
+
+                tickLabels.append("Collision")
+                cbar.ax.set_yticklabels(tickLabels)
+
+                plt.tight_layout()
+                self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_occupancy.png")
+
+            # Agent observation / transmission map
+            if self.cfg.LIMIT_OBSERVATION and observationStates and observationStates[state_start:state_end]:
+                obs_states_list, obs_alphas_list = zip(*observationStates[state_start:state_end])
+
+                observationMatrix = np.stack(obs_states_list)
+                observationAlphaMatrix = np.stack(obs_alphas_list)
+
+                colorCount = len(cognitiveAgents) + 1  # Free
+
+                if staticDataPresent:
+                    colorCount += 1
+
+                cmap = self.build_agent_colormap(colorCount)
+
+                bounds = [i - 0.5 for i in range(colorCount + 1)]
+                norm = BoundaryNorm(bounds, cmap.N)
+
+                plt.figure(figsize=(14, 14))
+
+                im = plt.imshow(
+                    observationMatrix,
+                    aspect="auto",
+                    origin="lower",
+                    cmap=cmap,
+                    norm=norm,
+                    alpha=observationAlphaMatrix,
+                    interpolation="nearest"
+                )
+
+                im.format_cursor_data = lambda _: ""
+
+                if self.cfg.SIM_MODE:
+                    plt.xlabel("Frequency Bin (Simulated 2.4-2.5 GHz)")
+                else:
+                    plt.xlabel(
+                        "Frequency Bin (" + (
+                            "2.4-2.5"
+                            if self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE] in (
+                                "./Data/spectrum_245ghz.dat",
+                                "./Data/union_spectrum_245ghz.dat"
+                            )
+                            else "2.59-2.69"
+                        ) + " GHz)"
+                    )
+
+                plt.ylabel(f"Evaluation Time Step (1 time step = {self.cfg.TIMESTEP_US} usec)")
+                plt.title(
+                    f"Agent Observation Windows and Transmissions "
+                    f"({len(observationStates):,} Evaluation Samples)"
+                )
+
+                cbar = plt.colorbar(im)
+                cbar.set_ticks(range(colorCount))
+
+                tickLabels = ["Empty"]
+
+                if staticDataPresent:
+                    tickLabels.append("Static Agents")
+
+                for agent, class_name, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+                    tickLabels.append(f"{class_name} {class_index}")
+
+                cbar.ax.set_yticklabels(tickLabels)
+
+                plt.tight_layout()
+                self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_observations.png")
+
+
 
         # Initialize summary containers
         reward_summary, bw_summary, coll_summary, delta_bw_summary, delta_cf_summary = [], [], [], [], []
 
         # Agent Reward Mean over time plot
-        plt.figure(figsize=(12, 8))
-        block = self.cfg.CPI_LEN
+        if generatePlots:
+            fig, ax = plt.subplots(figsize=(12, 8))
+        block = int(self.cfg.CPI_LEN / self.cfg.PULSES_PER_ACTION)
+        trainLength = None
 
-        for agent_type, agents, label_prefix in [
-            ("RandomStart", randomStartAgents, "Random Start Agent"),
-            ("SAA", saaAgents, "SAA Agent"),
-            ("PPO", ppoAgents, "PPO Agent"),
-            ("DQN", dqnAgents, "DQN Agent"),
-            ("MFOS", mfosAgents, "M-FOS Agent"),
-            ("DPG", dpgAgents, "DPG Agent"),
-            ("Ablated MFOS", ablatedMFOSAgents, "Ablated MFOS Agent")
-        ]:
-            for idx, agent in enumerate(agents):
-                allRewards = np.array(agent.allRewards)
-                x, mean, std = self.mean_std_every_n(allRewards, block)
-                plt.plot(x, mean, label=f"{label_prefix} {idx+1}")
-                plt.fill_between(x, mean - std, mean + std, alpha=0.25)
-                # Collect last 20% stats
-                last_idx = int(len(allRewards) * self.cfg.EVAL_SPLIT)
-                reward_summary.append({
-                    "agent_type": agent_type,
-                    "agent_idx": idx,
-                    "avg_reward": float(np.mean(allRewards[last_idx:])),
-                    "std_reward": float(np.std(allRewards[last_idx:])),
-                })
+        for agent, agent_type, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+            allRewards = np.array(agent.allRewards)
+            x, mean, std = self.mean_std_every_n(allRewards, block)
+            label = f"{agent_type} {class_index}"
+            if generatePlots:
+                if trainLength is None:
+                    trainLength = int(len(allRewards) * self.cfg.TRAIN_SPLIT)
+                ax.plot(x, mean, label=label)
+                ax.fill_between(x, mean - std, mean + std, alpha=0.25)
 
-        plt.xlabel("Time Step (1=52,428.8 usec = 1 CPI)")
-        plt.ylabel("Mean Reward")
-        plt.title("Mean Reward Over Time")
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.margins(x=0, y=0)
+            # Collect last 20% stats
+            start_idx = int(len(agent.allRewards) * self.cfg.TRAIN_SPLIT) + prevDatasetsActionCount
+            last_idx = start_idx + datasetActionCount
+            eval_rewards = allRewards[start_idx:last_idx]
+
+            reward_summary.append({
+                "agent_type": agent_type,
+                "agent_idx": class_index,
+                "avg_reward": float(np.mean(eval_rewards)),
+                "std_reward": float(np.std(eval_rewards)),
+            })
+        if generatePlots:
+            self.addDatasetMarkers(
+                ax,
+                datasetActionCounts,
+                trainLength=trainLength
+            )
+            ax.set_xlabel("Time Step (1=52,428.8 usec = 1 CPI)")
+            ax.set_ylabel("Mean Reward")
+            ax.set_title("Mean Reward Over Time")
+            ax.legend()
+            ax.grid(True)
+            fig.tight_layout()
+            ax.margins(x=0, y=0)
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_mean_reward.png")
 
         # Average BW usage per agent over time plot
-        plt.figure(figsize=(12, 8))
+        if generatePlots:
+            fig, ax = plt.subplots(figsize=(12, 8))
         block = self.cfg.CPI_LEN
 
-        for agent_type, agents, label_prefix in [
-            ("RandomStart", randomStartAgents, "Random Start Agent"),
-            ("SAA", saaAgents, "SAA Agent"),
-            ("PPO", ppoAgents, "PPO Agent"),
-            ("DQN", dqnAgents, "DQN Agent"),
-            ("MFOS", mfosAgents, "M-FOS Agent"),
-            ("DPG", dpgAgents, "DPG Agent"),
-            ("Ablated MFOS", ablatedMFOSAgents, "Ablated MFOS Agent")
-        ]:
-            for idx, agent in enumerate(agents):
-                allActionsArr = np.array(agent.allActions)
-                x, mean, std = self.mean_std_every_n(allActionsArr[:, 1], block)
-                plt.plot(x, mean, label=f"{label_prefix} {idx+1}")
-                plt.fill_between(x, mean - std, mean + std, alpha=0.25)
-                # Last 20% bandwidth
-                bandwidth = allActionsArr[:, 1]
-                start = int(len(bandwidth) * self.cfg.EVAL_SPLIT)
-                last_slice = bandwidth[start:]
+        for agent, agent_type, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+            allActions = np.array(agent.allActions)
 
-                bw_summary.append({
-                    "agent_type": agent_type,
-                    "agent_idx": idx,
-                    "avg_bw": float(np.mean(last_slice)),
-                    "std_bw": float(np.std(last_slice)),
-                })
+            x, mean, std = self.mean_std_every_n(allActions[:, 1], block)
+            label = f"{agent_type} {class_index}"
+            if generatePlots:
+                ax.plot(x, mean, label=label)
+                ax.fill_between(x, mean - std, mean + std, alpha=0.25)
+
+            # Last 20% bandwidth
+            start_idx = int(len(agent.allActions) * self.cfg.TRAIN_SPLIT) + prevDatasetsActionCount
+            last_idx = start_idx + datasetActionCount
+            eval_Actions = allActions[start_idx:last_idx]
+            bandwidth = eval_Actions[:, 1]
+
+            bw_summary.append({
+                "agent_type": agent_type,
+                "agent_idx": class_index,
+                "avg_bw": float(np.mean(bandwidth)),
+                "std_bw": float(np.std(bandwidth)),
+            })
             
-        plt.xlabel("Time Step (1 = 52,428.8 usec)")
-        plt.ylabel("Mean Bandwidth (MHz)")
-        plt.title("Mean Bandwidth Over Time")
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.margins(x=0, y=0)
-
+            
+        if generatePlots:
+            self.addDatasetMarkers(
+                ax,
+                datasetActionCounts,
+                trainLength=trainLength
+            )
+            ax.set_xlabel("Time Step (1 = 52,428.8 usec)")
+            ax.set_ylabel("Mean Bandwidth (MHz)")
+            ax.set_title("Mean Bandwidth Over Time")
+            ax.legend()
+            ax.grid(True)
+            fig.tight_layout()
+            ax.margins(x=0, y=0)
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_mean_bandwidth.png")
 
         # Average Collisions per agent over time plot
-        plt.figure(figsize=(12, 8))
+        if generatePlots:
+            fig, ax = plt.subplots(figsize=(12, 8))
         block = self.cfg.CPI_LEN
 
-        for agent_type, agents, label_prefix in [
-            ("RandomStart", randomStartAgents, "Random Start Agent"),
-            ("SAA", saaAgents, "SAA Agent"),
-            ("PPO", ppoAgents, "PPO Agent"),
-            ("DQN", dqnAgents, "DQN Agent"),
-            ("MFOS", mfosAgents, "M-FOS Agent"),
-            ("DPG", dpgAgents, "DPG Agent"),
-            ("Ablated MFOS", ablatedMFOSAgents, "Ablated MFOS Agent")
-        ]:
-            for idx, agent in enumerate(agents):
-                allCollisionsArr = np.array(agent.collisions)
-                x, mean, std = self.mean_std_every_n(allCollisionsArr, block)
-                plt.plot(x, mean, label=f"{label_prefix} {idx+1}")
-                plt.fill_between(x, mean - std, mean + std, alpha=0.25)
-                last_idx = int(len(allCollisionsArr) * self.cfg.EVAL_SPLIT)
-                coll_summary.append({
-                    "agent_type": agent_type,
-                    "agent_idx": idx,
-                    "avg_coll": float(np.mean(allCollisionsArr[last_idx:])),
-                    "std_coll": float(np.std(allCollisionsArr[last_idx:])),
-                })
+        for agent, agent_type, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+            collisions = np.array(agent.collisions)
 
-        plt.xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
-        plt.ylabel("Mean Collision Bandwidth (MHz)")
-        plt.title("Mean Collision Bandwidth Over Time")
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.margins(x=0, y=0)
+            x, mean, std = self.mean_std_every_n(collisions, block)
+            label = f"{agent_type} {class_index}"
+            if generatePlots:
+                ax.plot(x, mean, label=label)
+                ax.fill_between(x, mean - std, mean + std, alpha=0.25)
+
+            start_idx = int(len(agent.collisions) * self.cfg.TRAIN_SPLIT) + prevDatasetsActionCount
+            last_idx = start_idx + datasetActionCount
+            eval_collisions = collisions[start_idx:last_idx]
+            coll_summary.append({
+                "agent_type": agent_type,
+                "agent_idx": class_index,
+                "avg_coll": float(np.mean(eval_collisions)),
+                "std_coll": float(np.std(eval_collisions)),
+            })
+
+        if generatePlots:
+            self.addDatasetMarkers(
+                ax,
+                datasetActionCounts,
+                trainLength=trainLength
+            )
+            ax.set_xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
+            ax.set_ylabel("Mean Collision Bandwidth (MHz)")
+            ax.set_title("Mean Collision Bandwidth Over Time")
+            ax.legend()
+            ax.grid(True)
+            fig.tight_layout()
+            ax.margins(x=0, y=0)
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_mean_collision_bandwidth.png")
 
         # Delta BW Per Agent Plot
-        plt.figure(figsize=(12, 8))
+        if generatePlots:
+            fig, ax = plt.subplots(figsize=(12, 8))
         block = self.cfg.CPI_LEN
 
-        for agent_type, agents, label_prefix in [
-            ("SAA", saaAgents, "SAA Agent"),
-            ("PPO", ppoAgents, "PPO Agent"),
-            ("DQN", dqnAgents, "DQN Agent"),
-            ("MFOS", mfosAgents, "M-FOS Agent"),
-            ("DPG", dpgAgents, "DPG Agent"),
-            ("Ablated MFOS", ablatedMFOSAgents, "Ablated MFOS Agent")
-        ]:
-            for idx, agent in enumerate(agents):
-                allActionsArr = np.array(agent.allActions)
-                diffs = np.abs(np.diff(allActionsArr[:, 1]))  # bandwidth diffs
-                x, mean, std = self.mean_std_every_n(diffs, block)
-                plt.plot(x, mean, label=f"{label_prefix} {idx+1}")
-                plt.fill_between(x, mean - std, mean + std, alpha=0.25)
-                last_idx = int(len(mean) * self.cfg.EVAL_SPLIT)
-                delta_bw_summary.append({
-                    "agent_type": agent_type,
-                    "agent_idx": idx,
-                    "avg_delta_bw": float(np.mean(mean[last_idx:])),
-                    "std_delta_bw": float(np.mean(std[last_idx:])),
-                })
+        for agent, agent_type, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+            allActions = np.array(agent.allActions)
+            
+            diffs = np.abs(np.diff(allActions[:, 1]))  # bandwidth diffs
 
-        plt.xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
-        plt.ylabel("Mean |Δ Bandwidth| (MHz)")
-        plt.title("Average Bandwidth Change Over Time")
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.margins(x=0, y=0)
+            x, mean, std = self.mean_std_every_n(diffs, block)
+            label = f"{agent_type} {class_index}"
+            if generatePlots:
+                ax.plot(x, mean, label=label)
+                ax.fill_between(x, mean - std, mean + std, alpha=0.25)
+
+            start_idx = int(len(agent.allActions) * self.cfg.TRAIN_SPLIT) + prevDatasetsActionCount
+            last_idx = start_idx + datasetActionCount
+            eval_mean = diffs[start_idx:last_idx-1]
+
+            delta_bw_summary.append({
+                "agent_type": agent_type,
+                "agent_idx": class_index,
+                "avg_delta_bw": float(np.mean(eval_mean)),
+                "std_delta_bw": float(np.std(eval_mean)),
+            })
+
+        if generatePlots:
+            self.addDatasetMarkers(
+                ax,
+                datasetActionCounts,
+                trainLength=trainLength
+            )
+            ax.set_xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
+            ax.set_ylabel("Mean |Δ Bandwidth| (MHz)")
+            ax.set_title("Average Bandwidth Change Over Time")
+            ax.legend()
+            ax.grid(True)
+            fig.tight_layout()
+            ax.margins(x=0, y=0)
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_delta_bandwidth.png")
 
         # Delta Center Frequency Per Agent Plot
-        plt.figure(figsize=(12, 8))
+        if generatePlots:
+            fig, ax = plt.subplots(figsize=(12, 8))
         block = self.cfg.CPI_LEN
+        for agent, agent_type, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+            allActions = np.array(agent.allActions)
 
-        for agent_type, agents, label_prefix in [
-            ("SAA", saaAgents, "SAA Agent"),
-            ("PPO", ppoAgents, "PPO Agent"),
-            ("DQN", dqnAgents, "DQN Agent"),
-            ("MFOS", mfosAgents, "M-FOS Agent"),
-            ("DPG", dpgAgents, "DPG Agent"),
-            ("Ablated MFOS", ablatedMFOSAgents, "Ablated MFOS Agent")
-        ]:
-            for idx, agent in enumerate(agents):
-                allActionsArr = np.array(agent.allActions)
-                diffs = np.abs(np.diff(allActionsArr[:, 0]))  # center freq diffs
-                x, mean, std = self.mean_std_every_n(diffs, block)
-                plt.plot(x, mean, label=f"{label_prefix} {idx+1}")
-                plt.fill_between(x, mean - std, mean + std, alpha=0.25)
-                last_idx = int(len(mean) * self.cfg.EVAL_SPLIT)
-                delta_cf_summary.append({
-                    "agent_type": agent_type,
-                    "agent_idx": idx,
-                    "avg_delta_cf": float(np.mean(mean[last_idx:])),
-                    "std_delta_cf": float(np.mean(std[last_idx:])),
-                })
+            diffs = np.abs(np.diff(allActions[:, 0])) # center freq diffs
 
-        plt.xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
-        plt.ylabel("Mean |Δ Center Frequency| (MHz)")
-        plt.title("Average Center Frequency Change Over Time")
-        plt.legend()
-        plt.grid(True)
-        plt.tight_layout()
-        plt.margins(x=0, y=0)
-        plt.show()
+            x, mean, std = self.mean_std_every_n(diffs, block)
+            label = f"{agent_type} {class_index}"
+            if generatePlots:
+                ax.plot(x, mean, label=label)
+                ax.fill_between(x, mean - std, mean + std, alpha=0.25)
+                
+            start_idx = int(len(agent.allActions) * self.cfg.TRAIN_SPLIT) + prevDatasetsActionCount
+            last_idx = start_idx + datasetActionCount
+            eval_mean = diffs[start_idx:last_idx-1]
 
+            delta_cf_summary.append({
+                "agent_type": agent_type,
+                "agent_idx": class_index,
+                "avg_delta_cf": float(np.mean(eval_mean)),
+                "std_delta_cf": float(np.std(eval_mean)),
+            })
+
+        if generatePlots:
+            self.addDatasetMarkers(
+                ax,
+                datasetActionCounts,
+                trainLength=trainLength
+            )
+            ax.set_xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
+            ax.set_ylabel("Mean |Δ Center Frequency| (MHz)")
+            ax.set_title("Average Center Frequency Change Over Time")
+            ax.legend()
+            ax.grid(True)
+            fig.tight_layout()
+            ax.margins(x=0, y=0)
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_delta_center_frequency.png")
         rows = []
 
-        agent_types = [
-            ("RandomStart", randomStartAgents, reward_summary, coll_summary),
-            ("SAA", saaAgents, reward_summary, coll_summary, bw_summary, delta_bw_summary, delta_cf_summary),
-            ("PPO", ppoAgents, reward_summary, coll_summary, bw_summary, delta_bw_summary, delta_cf_summary),
-            ("DQN", dqnAgents, reward_summary, coll_summary, bw_summary, delta_bw_summary, delta_cf_summary),
-            ("MFOS", mfosAgents, reward_summary, coll_summary, bw_summary, delta_bw_summary, delta_cf_summary),
-            ("DPG", dpgAgents, reward_summary, coll_summary, bw_summary, delta_bw_summary, delta_cf_summary),
-            ("Ablated MFOS", ablatedMFOSAgents, "Ablated MFOS Agent")
-        ]
+        for agent, class_name, class_index in self.enumerate_agents_by_class(cognitiveAgents):
+            row = {
+                "Agent": f"{class_name}_{class_index}",
+                "AvgReward": self.get_stat(reward_summary, class_name, class_index, "avg_reward"),
+                "StdReward": self.get_stat(reward_summary, class_name, class_index, "std_reward"),
+                "AvgCollision": self.get_stat(coll_summary, class_name, class_index, "avg_coll"),
+                "StdCollision": self.get_stat(coll_summary, class_name, class_index, "std_coll"),
+                "AvgBW": self.get_stat(bw_summary, class_name, class_index, "avg_bw"),
+                "StdBW": self.get_stat(bw_summary, class_name, class_index, "std_bw"),
+                "AvgDeltaBW": self.get_stat(delta_bw_summary, class_name, class_index, "avg_delta_bw"),
+                "StdDeltaBW": self.get_stat(delta_bw_summary, class_name, class_index, "std_delta_bw"),
+                "AvgDeltaCF": self.get_stat(delta_cf_summary, class_name, class_index, "avg_delta_cf"),
+                "StdDeltaCF": self.get_stat(delta_cf_summary, class_name, class_index, "std_delta_cf")
+            }
 
-
-        # Build rows
-        for agent_type, agents, *stat_lists in agent_types:
-            for idx, agent in enumerate(agents):
-                row = {
-                    "Agent": f"{agent_type}_{idx+1}",
-                    "AvgReward": self.get_stat(reward_summary, agent_type, idx, "avg_reward"),
-                    "StdReward": self.get_stat(reward_summary, agent_type, idx, "std_reward"),
-                    "AvgCollision": self.get_stat(coll_summary, agent_type, idx, "avg_coll"),
-                    "StdCollision": self.get_stat(coll_summary, agent_type, idx, "std_coll"),
-                    "AvgBW": self.get_stat(bw_summary, agent_type, idx, "avg_bw"),
-                    "StdBW": self.get_stat(bw_summary, agent_type, idx, "std_bw"),
-                }
-                if agent_type != "RandomStart":  # these have ΔBW / ΔCF stats
-                    row.update({
-                        "AvgDeltaBW": self.get_stat(delta_bw_summary, agent_type, idx, "avg_delta_bw"),
-                        "StdDeltaBW": self.get_stat(delta_bw_summary, agent_type, idx, "std_delta_bw"),
-                        "AvgDeltaCF": self.get_stat(delta_cf_summary, agent_type, idx, "avg_delta_cf"),
-                        "StdDeltaCF": self.get_stat(delta_cf_summary, agent_type, idx, "std_delta_cf"),
-                    })
-                rows.append(row)
+            rows.append(row)
 
         # Save to Excel
         df = pd.DataFrame(rows)
-        df = df.round(4)
+        df.round(4)
+        dfs = []
+        dfs.append((df, (datasetName + " Evaluation Summary")))
 
         # Ensure output directory exists
-        output_dir = os.path.dirname(self.cfg.OUTPUT_FILE)
-        if output_dir:
-            os.makedirs(output_dir, exist_ok=True)
-
-        base, ext = os.path.splitext(self.cfg.OUTPUT_FILE)
-        i = 1
-
-        while True:
-            try:
-                df.to_excel(self.cfg.OUTPUT_FILE, index=False)
-                print(f"\nSaved evaluation summary to {self.cfg.OUTPUT_FILE}")
-                break
-            except PermissionError:
-                self.cfg.OUTPUT_FILE = f"{base}_{i}{ext}"
-                i += 1
+        self.saveToExcelFile(dfs, self.cfg.OUTPUT_DIR, self.cfg.OUTPUT_FILE)
 
         print("\n=== Evaluation Summary ===")
         print(df)
 
-        input("Press Enter to close all plots and exit...")
+        if not self.cfg.HEADLESS:
+            if generatePlots:
+                        
+                plt.show()
+
+                input("Press Enter to close all plots and exit...")
+
 
     def successiveHalving(self):
         self.cfg.MULTI_AGENT = False
         currentState = staticState = self.initState() # S
         occupiedBwPerIteration = []
-        spectrumSampleSize=30_000
+        spectrumSampleSize=self.cfg.SPECTRUM_SAMPLE_SIZE
         allStates = []
         deadspace = [] # MHz
         staticAgentRNG = np.random.default_rng(self.cfg.SEED)
@@ -1156,40 +2198,37 @@ class Environment:
         self.cfg.SEED += 1
         torch.Generator(device=self.cfg.DEVICE).manual_seed(self.cfg.SEED)
 
-
-        liveDataFilename = self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE]
-        storedStateFile = self.cfg.STORED_STATE_MAP[liveDataFilename]
+        realDataFilename = self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE]
+        storedStateFile = self.cfg.STORED_STATE_MAP[realDataFilename]
         startingFrequency = self.cfg.STARTING_FREQUENCY_MAP[storedStateFile]
 
-        if not self.cfg.SIM_MODE and not os.path.exists(storedStateFile) and not os.path.exists(liveDataFilename):
-            print(f"Warning: files not found -> {storedStateFile} -> {liveDataFilename}")
+        if not self.cfg.SIM_MODE and not os.path.exists(storedStateFile) and not os.path.exists(realDataFilename):
+            print(f"Warning: files not found -> {storedStateFile} -> {realDataFilename}")
             self.cfg.SIM_MODE = True
 
         # If precomputed file exists, just load it
         if not self.cfg.SIM_MODE:
             if os.path.exists(storedStateFile):
                 npz = np.load(storedStateFile)
-                liveData = npz["states"]  # shape (num_samples, fftSize), dtype=bool
-                print("Loaded precomputed states:", liveData.shape)
+                realData = npz["states"]  # shape (num_samples, fftSize), dtype=bool
+                print("Loaded precomputed states:", realData.shape)
             else:
-                liveData = []
+                realData = []
                 sp = SignalProcessor(self.cfg)
-                with open(liveDataFilename, "rb") as f:
+                with open(realDataFilename, "rb") as f:
                     while True:
                         state = sp.compute_state_from_file(f)
                         if state is None:
                             break
-                        liveData.append(state)
+                        realData.append(state)
                 
-                liveData = np.stack(liveData)  # (num_samples, fftSize)
+                realData = np.stack(realData)  # (num_samples, fftSize)
                 
                 # Save for future reuse
-                np.savez_compressed(storedStateFile, states=liveData)
-                print("Saved precomputed states:", liveData.shape)
+                np.savez_compressed(storedStateFile, states=realData)
+                print("Saved precomputed states:", realData.shape)
 
-        iterations = self.cfg.ITERATIONS if self.cfg.SIM_MODE else liveData.shape[0]
-        timestep = pulseWidth = 10.24
-        iterationsInPulse = int(self.cfg.PRI / timestep)
+        iterations = self.cfg.ITERATIONS if self.cfg.SIM_MODE else realData.shape[0]
 
 
         # Static Agents For Simulating Environment
@@ -1208,6 +2247,7 @@ class Environment:
         for staticAgent in range(numRectangleAgents):
             staticAgents.append(StaticAgent(rng=staticAgentRNG, staticType=StaticType.Rectangular, agentTypeIndex=staticAgent))
 
+        cognitiveAgents = []
         # PPO Agent Parameters
         numPpoAgents = 0 #self.cfg.AGENTS['ppo'] # Proximal Policy Optimization
         ppoTrials = []
@@ -1222,23 +2262,25 @@ class Environment:
                 "batch_size": ppoAgentRNG.choice([4,8,16,32,64]),
                 "bptt_chunk": ppoAgentRNG.choice([8,16,32,64,128])
             }
-            
-            
             agent = PPOAgent(fftSize=self.cfg.FFT_SIZE, 
-                                      cpiLen=self.cfg.CPI_LEN, 
-                                      device=self.cfg.DEVICE,
-                                      gamma=config.get("gamma"),
-                                      lam=config.get("lam"),
-                                      clip_eps=config.get("clip"),
-                                      lr=config.get("lr"),
-                                      batch_size=config.get("batch_size"),
-                                      bptt_chunk=config.get("bptt_chunk"),
-                                      entropy_coef=config.get("entropy_coef"),
-                                      seed=ppoSeed+ppoAgentI)
+                             observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                             cpiLen=self.cfg.CPI_LEN, 
+                             iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
+                             device=self.cfg.DEVICE,
+                             gamma=config.get("gamma"),
+                             lam=config.get("lam"),
+                             clip_eps=config.get("clip"),
+                             lr=config.get("lr"),
+                             batch_size=config.get("batch_size"),
+                             bptt_chunk=config.get("bptt_chunk"),
+                             entropy_coef=config.get("entropy_coef"),
+                             seed=ppoSeed+ppoAgentI, 
+                             binSize=self.cfg.BIN_SIZE, 
+                             startingFrequency=startingFrequency)
+            cognitiveAgents.append(agent)
             ppoTrials.append({
                 "agent": agent,
-                "config": config,
-                "history": deque(maxlen=iterationsInPulse)
+                "config": config
             })
 
         # DQN Agent Parameters
@@ -1261,21 +2303,23 @@ class Environment:
                 "epsilon": dqnAgentRNG.uniform(0.8, 1),
                 "batch_size": dqnAgentRNG.choice([32, 64, 128])            
             }
-            
-            
             agent = DQNAgent(actionList=DQN_ACTIONS,
                             fftSize=self.cfg.FFT_SIZE,
+                            observationSize=self.cfg.OBSERVATION_BIN_SIZE,
                             seed=dqnSeed+dqnAgentI,
                             cpiLen=self.cfg.CPI_LEN, 
+                            iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
                             device=self.cfg.DEVICE,
                             epsilon=config.get("epsilon"),
                             gamma=config.get("gamma"),
                             lr=config.get("lr"), 
-                            batch_size=config.get("batch_size"))
+                            batch_size=config.get("batch_size"), 
+                            binSize=self.cfg.BIN_SIZE, 
+                            startingFrequency=startingFrequency)
+            cognitiveAgents.append(agent)
             dqnTrials.append({
                 "agent": agent,
-                "config": config,
-                "history": deque(maxlen=iterationsInPulse)
+                "config": config
             })
 
         # Ablated M-FOS Agent Initialization
@@ -1286,29 +2330,35 @@ class Environment:
             config = {
                 "lr": 10 ** mfosRNG.uniform(-5, -3),
                 "gamma": mfosRNG.uniform(0.9, 0.999),                        # uniform
-                "exploration_center": mfosRNG.uniform(0.01, 0.3),
-                "exploration_bw": mfosRNG.uniform(0.01, 0.2),
-                "entropy_coef": 10 ** mfosRNG.uniform(-4, -2)       
+                "exploration_center": mfosRNG.uniform(0.01, 0.9),
+                "exploration_bw": mfosRNG.uniform(0.02, 0.15),
+                "exploration_obs": mfosRNG.uniform(0.05, 0.3),
+                "entropy_coef_tx": 10 ** mfosRNG.uniform(-4, -2),
+                "entropy_coef_obs": 10 ** mfosRNG.uniform(-4, -2)
             }
             agent = AblatedMFOSAgent(
                 fftSize=self.cfg.FFT_SIZE,
-                cpiLen=self.cfg.CPI_LEN,
+                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                cpiLen=self.cfg.CPI_LEN, 
+                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
                 device=self.cfg.DEVICE,
                 genome=config,
-                seed=mfosSeed + mfosAgentI #42075 is good for random genomes and weights?
+                seed=mfosSeed + mfosAgentI, #42075 is good for random genomes and weights?
+                binSize=self.cfg.BIN_SIZE, 
+                startingFrequency=startingFrequency
             )
+            cognitiveAgents.append(agent)
             ablatedMFOSTrials.append({
                 "agent": agent,
-                "config": config,
-                "history": deque(maxlen=iterationsInPulse)
+                "config": config
             })
     
         binOwnership = np.zeros(self.cfg.FFT_SIZE, dtype=np.int16) # 0=unowned, 1=staticOwner, 2+=cogUser
 
         CHECKPOINTS = [
-            12500 * iterationsInPulse,
-            25000 * iterationsInPulse,
-            37500 * iterationsInPulse,
+            12500 * self.cfg.ITERATIONS_PER_PULSE,
+            25000 * self.cfg.ITERATIONS_PER_PULSE,
+            37500 * self.cfg.ITERATIONS_PER_PULSE,
             iterations
         ]
 
@@ -1366,53 +2416,28 @@ class Environment:
             if i % 100_000 == 0:
                 print(int(i/1000), "K iterations completed.")
             
-            # store previous state space without the active agents action
-            for trial in ppoTrials:
-                trial["history"].append(staticState.copy())
-            for trial in dqnTrials:
-                trial["history"].append(staticState.copy())
-            for trial in ablatedMFOSTrials:
-                trial["history"].append(staticState.copy())
-
-            # Generate actions for agents
-            for trial in ppoTrials:
-                agent = trial["agent"]
-                if i % iterationsInPulse == 0: # every 204.8 usec
-                    agentStates = trial["history"]
-                    if len(agentStates) == iterationsInPulse:
-                        agent.selectAction(state_seq=agentStates, eval_mode=self.cfg.EVAL_MODE)
-                        agent.storeAction(agent.curActionAsCenterFreqBW(self.cfg.BIN_SIZE, startingFrequency))
-                elif i % iterationsInPulse == 1: # Pulse lasts one iteration, then listens for PRI duration
-                    agent.isTransmitting = False
-            for trial in dqnTrials:
-                agent = trial["agent"]
-                if i % iterationsInPulse == 0: # every 204.8 usec
-                    agentStates = trial["history"]
-                    if len(agentStates) == iterationsInPulse:
-                        agent.selectAction(state_seq=agentStates, eval_mode=self.cfg.EVAL_MODE)
-                        agent.storeAction(agent.curActionAsCenterFreqBW(self.cfg.BIN_SIZE, startingFrequency))
-                elif i % iterationsInPulse == 1: # Pulse lasts one iteration, then listens for PRI duration
-                    agent.isTransmitting = False
-            for trial in ablatedMFOSTrials:
-                agent = trial["agent"]
-                if i % iterationsInPulse == 0: # every 204.8 usec
-                    agentStates = trial["history"]
-                    if len(agentStates) == iterationsInPulse:
-                        agent.selectAction(state_seq=agentStates, eval_mode=self.cfg.EVAL_MODE)
-                        agent.storeAction(agent.curActionAsCenterFreqBW(self.cfg.BIN_SIZE, startingFrequency))
-                elif i % iterationsInPulse == 1: # Pulse lasts one iteration, then listens for PRI duration
-                    agent.isTransmitting = False   
-
-                    
             
+            # Generate actions for agents
+            for agent in cognitiveAgents:
+                if len(agent.lastPulseStates) == agent.iterationsPerPulse:
+                    if i % agent.iterationsPerAction == agent.startIndex: # every 204.8 usec
+                        agent.selectAction(eval_mode=self.cfg.EVAL_MODE, obs_only=False)
+                        agent.storeAction(agent.curActionAsCenterFreqBW())
+                    elif i % agent.iterationsPerPulse == agent.startIndex and not agent.currentAction == None:
+                        agent.selectAction(eval_mode=self.cfg.EVAL_MODE, obs_only=True)
+                        agent.storeAction(agent.curActionAsCenterFreqBW())
+                    elif i % agent.iterationsPerPulse == ((agent.startIndex+1) % agent.iterationsPerPulse): # Pulse lasts one iteration, then listens for PRI duration
+                        agent.isTransmitting = False
+           
+
             # Static Agent Actions. Simulate frequency changes
             currentState = self.initState()
             for staticAgent in staticAgents:
                 staticAgent.iterateCurrentAction()
                 currentState = self.updateStateInterval(currentState, staticAgent.currentAction)
 
-            if self.cfg.SIM_MODE == False: # Use Live Data
-                currentState = currentState | liveData[i%len(liveData)]
+            if self.cfg.SIM_MODE == False: # Use real Data
+                currentState = currentState | realData[i%len(realData)]
                 
             staticState = currentState.copy()
             
@@ -1422,13 +2447,13 @@ class Environment:
             self.updateBinOwnership(
                 binOwnership=binOwnership, 
                 staticState=staticState, 
-                cognitiveAgents=([trial["agent"] for trial in ppoTrials] + [trial["agent"] for trial in dqnTrials] + [trial["agent"] for trial in ablatedMFOSTrials])
+                cognitiveAgents=cognitiveAgents
             )
             # Only build labeled state for final sample size
             if i >= iterations-spectrumSampleSize: 
                 allStates.append(self.build_labeled_state(
                     staticState=staticState,
-                    listOfAgents=([trial["agent"] for trial in ppoTrials] + [trial["agent"] for trial in dqnTrials] + [trial["agent"] for trial in ablatedMFOSTrials]),
+                    listOfAgents=cognitiveAgents,
                     binOwnership=binOwnership
                 ))
             deadSpaceInterval = self.getLargestDeadSpaceInterval(currentState)
@@ -1437,49 +2462,38 @@ class Environment:
             else: 
                 deadspace.append((deadSpaceInterval[1] - deadSpaceInterval[0]) * self.cfg.BIN_SIZE)
             
-
             # Compute reward for cognitive agents
             Rewards.computeRewardsForAgents(
-                cognitiveAgents=([trial["agent"] for trial in ppoTrials] + [trial["agent"] for trial in dqnTrials] + [trial["agent"] for trial in ablatedMFOSTrials]),
+                cognitiveAgents=cognitiveAgents,
                 binOwnership=binOwnership,
-                config=self.cfg,
-                startingFrequency=startingFrequency
+                config=self.cfg
             )
             
-            if i > 0 and len(ablatedMFOSTrials[0]["history"]) == iterationsInPulse: # every 204.8 usec
-                # Update PPO Agents
-                for ppoAgent in [trial["agent"] for trial in ppoTrials]:
-                    if len(ppoAgent.allRewards) > 0 and len(ppoAgent.pulseRewards) == 0:
-                        ppoAgent.store_reward(
-                            reward=ppoAgent.allRewards[-1],
-                            done=False
-                        )
-                        ppoAgent.update()
-                # Update DQN Agents
-                for dqnAgent in [trial["agent"] for trial in dqnTrials]:
-                    if len(dqnAgent.allRewards) > 0 and len(dqnAgent.pulseRewards) == 0:
-                        dqnAgent.buffer.push(
-                            dqnAgent.state_t,
-                            dqnAgent.action_idx,
-                            dqnAgent.allRewards[-1],
-                            currentState.astype(np.float32),
-                            False
-                        )
-                        dqnAgent.train_step()
-                        
-                
-                # Update Ablated M-FOS Agents  
-                for ablatedMfosAgent in [trial["agent"] for trial in ablatedMFOSTrials]:
-                    if len(ablatedMfosAgent.allRewards) > 0 and len(ablatedMfosAgent.pulseRewards) == 0:
-                        ablatedMfosAgent.record_reward(reward=ablatedMfosAgent.allRewards[-1])
-                        ablatedMfosAgent.update()
-
-            if i % (iterationsInPulse * 1000) == 0:
-                for dqnAgent in [trial["agent"] for trial in dqnTrials]:
-                    dqnAgent.target.load_state_dict(dqnAgent.policy.state_dict())
+            # store new state space without the active agents action
+            for agent in cognitiveAgents:
+                prevStateWithoutAgent = staticState.copy()
+                if self.cfg.MULTI_AGENT:
+                    for agent2 in cognitiveAgents:
+                        if agent != agent2 and agent2.isTransmitting:
+                            prevStateWithoutAgent = self.updateStateInterval(prevStateWithoutAgent, agent2.currentAction)
+                if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, SAAAgent):
+                    snapshot_idx = (i - agent.startIndex) % self.cfg.ITERATIONS_PER_PULSE
+                    offset_idx = min(
+                        snapshot_idx * agent.observationCenterCount // self.cfg.ITERATIONS_PER_PULSE,
+                        agent.observationCenterCount-1
+                    )
+                    observation = self.get_observation_window(prevStateWithoutAgent, agent, offset_idx)
+                    agent.lastPulseStates.append(observation)
+                else:
+                    agent.lastPulseStates.append(prevStateWithoutAgent)
+            
+            # Update agents
+            if not self.cfg.EVAL_MODE: # every 204.8 usec
+                for agent in cognitiveAgents:
+                    agent.storeAndUpdate()
                 
 
-        liveData = None
+        realData = None
 
         scores = []
 
@@ -1551,7 +2565,7 @@ class Environment:
         print("Top 5 Ablated M-FOS Hyperparameter Trials")
         print("==============================")
 
-        print("\nRank | Reward | Learning Rate | Gamma | Exploration Center | Exploration BW | Entropy")
+        print("\nRank | Reward | Learning Rate | Gamma | Exploration Center | Exploration BW | Exploration Obs | entropy Tx | Entropy Obs")
         print("-" * 80)
 
         for rank, (reward, trial) in enumerate(scores, start=1):
@@ -1563,5 +2577,7 @@ class Environment:
                 f"{cfg['gamma']:.4f} | "
                 f"{cfg['exploration_center']:.4f} | "
                 f"{cfg['exploration_bw']:.5f} | "
-                f"{cfg['entropy_coef']:.5f}"
+                f"{cfg['exploration_obs']:.5f} | "
+                f"{cfg['entropy_coef_tx']:.5f} | "
+                f"{cfg['entropy_coef_obs']:.5f}"
             )
