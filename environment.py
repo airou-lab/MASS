@@ -8,13 +8,13 @@ import pandas as pd
 import itertools
 from Agents.Control.StaticAgent import StaticAgent
 from Agents.Control.StaticAgent import StaticType
-from Agents.Control.SAAAgent import SAAAgent
+from Agents.Control.HASAAAgent import HASAAAgent
 from Agents.PPO.PPOAgent import PPOAgent
 from Agents.PPO.MAPPOAgent import MAPPOAgent, MAPPOCoordinator
-from Agents.DQN.DQNAgent import DQNAgent
+from Agents.DDRQN.DDRQNAgent import DDRQNAgent
 from Agents.Control.FixedStartAgent import FixedStartAgent
-from Agents.MFOS.MFOSAgent2 import AblatedMFOSAgent
-from Agents.MFOS.MFOSAgent2 import MFOSAgent
+from Agents.EvoPPO.EvoPPOAgent2 import AblatedEvoPPOAgent
+from Agents.EvoPPO.EvoPPOAgent2 import EvoPPOAgent
 from rewards import Rewards
 from signal_processing import SignalProcessor
 import matplotlib.pyplot as plt
@@ -128,7 +128,7 @@ class Environment:
 
         for idx, agent in enumerate(listOfAgents):
 
-            if agent.currentAction is None or isinstance(agent, (FixedStartAgent, SAAAgent)):
+            if agent.currentAction is None or isinstance(agent, (FixedStartAgent, HASAAAgent)):
                 continue
 
             agent_label = idx + (2 if staticDataPresent else 1)
@@ -562,13 +562,13 @@ class Environment:
     def initializeCognitiveAgents(self, startingFrequency):
         randomStartAgentRNG = np.random.default_rng(self.cfg.SEED)
         self.cfg.SEED += 1
-        dqnSeed = self.cfg.SEED
+        ddrqnSeed = self.cfg.SEED
         self.cfg.SEED += 1
         ppoSeed=self.cfg.SEED
         self.cfg.SEED += 1
-        mfosSeed=self.cfg.SEED
+        evoPpoSeed=self.cfg.SEED
         self.cfg.SEED += 1
-        ablatedMfosSeed=self.cfg.SEED
+        ablatedEvoPpoSeed=self.cfg.SEED
         self.cfg.SEED += 1
         mappoSeed=self.cfg.SEED
         self.cfg.SEED += 1
@@ -588,26 +588,26 @@ class Environment:
             randAgent.storeAction(randAgent.curActionAsCenterFreqBW())
             cognitiveAgents.append(randAgent)
             
-        # SAA Agent Parameters
-        for _ in range(self.cfg.AGENTS['saa']):
+        # HASAA Agent Parameters
+        for _ in range(self.cfg.AGENTS['hasaa']):
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            saaAgent = SAAAgent(startIndex=startIndex, 
+            hasaaAgent = HASAAAgent(startIndex=startIndex, 
                                 binSize=self.cfg.BIN_SIZE, 
                                 startingFrequency=startingFrequency, 
                                 pulsesPerAction=self.cfg.PULSES_PER_ACTION,
                                 fullObservation=(not self.cfg.LIMIT_OBSERVATION))
-            cognitiveAgents.append(saaAgent)
+            cognitiveAgents.append(hasaaAgent)
             
         # PPO Agent Parameters
         for ppoAgentI in range(self.cfg.AGENTS['ppo']):
             bestConfig = {
-                "lr": 3.6e-4,   # log-uniform
+                "lr": 3.62e-4,   # log-uniform
                 "gamma": 0.9514,                        # uniform
-                "lam": 0.9514,
+                "lam": 0.9033,
                 "clip": 0.277,
                 "entropy_coef": 0.04019,
                 "batch_size": 64,
-                "bptt_chunk": 20
+                "bptt_chunk": 16
             }
 
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
@@ -633,9 +633,9 @@ class Environment:
                                 fullObservation=(not self.cfg.LIMIT_OBSERVATION))
             cognitiveAgents.append(ppoAgent)
 
-        # DQN Agent Parameters
-        numDqnAgents = self.cfg.AGENTS['dqn']
-        if numDqnAgents > 0:
+        # DDRQN Agent Parameters
+        numDdrqnAgents = self.cfg.AGENTS['ddrqn']
+        if numDdrqnAgents > 0:
             BANDWIDTHS = [96, 128, 160] #[32, 64, 96]
             CENTERS = np.linspace(0, self.cfg.FFT_SIZE-1, 32, dtype=int)
             observationCenterCount = (self.cfg.FFT_SIZE + self.cfg.OBSERVATION_BIN_SIZE - 1) // self.cfg.OBSERVATION_BIN_SIZE
@@ -645,7 +645,7 @@ class Environment:
                 observationCenterCount,
                 dtype=int
             )
-            DQN_ACTIONS = []
+            DDRQN_ACTIONS = []
             for bw in BANDWIDTHS:
                 for tx_center in CENTERS:
 
@@ -656,10 +656,10 @@ class Environment:
                         continue
                     if self.cfg.LIMIT_OBSERVATION:
                         for obs_centers in itertools.combinations_with_replacement(OBSERVATION_CENTERS, self.cfg.OBSERVATION_CENTER_COUNT):
-                            DQN_ACTIONS.append((start, stop, obs_centers))
+                            DDRQN_ACTIONS.append((start, stop, obs_centers))
                     else:
-                        DQN_ACTIONS.append((start, stop))
-            for dqnI in range(numDqnAgents):
+                        DDRQN_ACTIONS.append((start, stop))
+            for ddrqnI in range(numDdrqnAgents):
                 bestConfig = {
                     "lr": 4.42e-5,   # log-uniform
                     "gamma": 0.9281,                        # uniform
@@ -668,26 +668,26 @@ class Environment:
                 }
                 
                 startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-                dqnAgent = DQNAgent(actionList=DQN_ACTIONS,
-                                fftSize=self.cfg.FFT_SIZE,
-                                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
-                                seed=dqnSeed+dqnI,
-                                cpiLen=self.cfg.CPI_LEN, 
-                                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
-                                observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT, 
-                                device=self.cfg.DEVICE,
-                                epsilon=bestConfig.get("epsilon"),
-                                gamma=bestConfig.get("gamma"),
-                                lr=bestConfig.get("lr"), 
-                                batch_size=bestConfig.get("batch_size"),
-                                startIndex=startIndex, 
-                                binSize=self.cfg.BIN_SIZE, 
-                                startingFrequency=startingFrequency, 
-                                pulsesPerAction=self.cfg.PULSES_PER_ACTION,
-                                fullObservation=(not self.cfg.LIMIT_OBSERVATION))
-                cognitiveAgents.append(dqnAgent)
-        # M-FOS Agent Initialization
-        for mfosAgentI in range(self.cfg.AGENTS['mfos']):
+                ddrqnAgent = DDRQNAgent(actionList=DDRQN_ACTIONS,
+                                    fftSize=self.cfg.FFT_SIZE,
+                                    observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                                    seed=ddrqnSeed+ddrqnI,
+                                    cpiLen=self.cfg.CPI_LEN, 
+                                    iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
+                                    observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT, 
+                                    device=self.cfg.DEVICE,
+                                    epsilon=bestConfig.get("epsilon"),
+                                    gamma=bestConfig.get("gamma"),
+                                    lr=bestConfig.get("lr"), 
+                                    batch_size=bestConfig.get("batch_size"),
+                                    startIndex=startIndex, 
+                                    binSize=self.cfg.BIN_SIZE, 
+                                    startingFrequency=startingFrequency, 
+                                    pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                                    fullObservation=(not self.cfg.LIMIT_OBSERVATION))
+                cognitiveAgents.append(ddrqnAgent)
+        # EvoPPO Agent Initialization
+        for evoPpoAgentI in range(self.cfg.AGENTS['evo_ppo']):
             base_genome = {
                 "lr": 2.82e-4,
                 "gamma": 0.975,
@@ -698,13 +698,13 @@ class Environment:
             }
             # base_genome = None # Random Genomes
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            mfosAgent = MFOSAgent(
+            evoPpoAgent = EvoPPOAgent(
                 population_size=5,
                 base_genome=base_genome,
                 mutation_scale=0.05,
                 elite_fraction=.4,
                 fresh_fraction=0.2,
-                seed=mfosSeed + mfosAgentI, #42075 is good for random genomes and weights?
+                seed=evoPpoSeed + evoPpoAgentI, #42075 is good for random genomes and weights?
                 device=self.cfg.DEVICE,
                 fftSize=self.cfg.FFT_SIZE,
                 observationSize=self.cfg.OBSERVATION_BIN_SIZE,
@@ -717,10 +717,10 @@ class Environment:
                 pulsesPerAction=self.cfg.PULSES_PER_ACTION,
                 fullObservation=(not self.cfg.LIMIT_OBSERVATION)
             )
-            cognitiveAgents.append(mfosAgent)
+            cognitiveAgents.append(evoPpoAgent)
 
-        # Ablated M-FOS Agent Initialization
-        for mfosAgentI in range(self.cfg.AGENTS['ablated_mfos']):
+        # Ablated EvoPPO Agent Initialization
+        for evoPpoAgentI in range(self.cfg.AGENTS['ablated_evo_ppo']):
             base_genome = {
                 "lr": 2.82e-4,
                 "gamma": 0.975,
@@ -730,7 +730,7 @@ class Environment:
                 "entropy_coef_obs": 0.005
             }
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            ablatedMfosAgent = AblatedMFOSAgent(
+            ablatedEvoPpoAgent = AblatedEvoPPOAgent(
                 fftSize=self.cfg.FFT_SIZE,
                 observationSize=self.cfg.OBSERVATION_BIN_SIZE,
                 cpiLen=self.cfg.CPI_LEN, 
@@ -738,24 +738,24 @@ class Environment:
                 observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
                 device=self.cfg.DEVICE,
                 genome=base_genome,
-                seed=ablatedMfosSeed + mfosAgentI, #42075 is good for random genomes and weights?
+                seed=ablatedEvoPpoSeed + evoPpoAgentI, #42075 is good for random genomes and weights?
                 startIndex=startIndex, 
                 binSize=self.cfg.BIN_SIZE, 
                 startingFrequency=startingFrequency, 
                 pulsesPerAction=self.cfg.PULSES_PER_ACTION,
                 fullObservation=(not self.cfg.LIMIT_OBSERVATION)
             )
-            cognitiveAgents.append(ablatedMfosAgent)
+            cognitiveAgents.append(ablatedEvoPpoAgent)
 
         for _ in range(self.cfg.AGENTS['mappo']):
             bestConfig = {
-                "lr": 3.6e-4,   # log-uniform
+                "lr": 3.62e-4,   # log-uniform
                 "gamma": 0.9514,                        # uniform
-                "lam": 0.9514,
+                "lam": 0.9033,
                 "clip": 0.277,
                 "entropy_coef": 0.04019,
                 "batch_size": 64,
-                "bptt_chunk": 20
+                "bptt_chunk": 16
             }
 
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
@@ -781,10 +781,11 @@ class Environment:
                 entropy_coef=bestConfig.get("entropy_coef"), 
                 batch_size=bestConfig.get("batch_size"), 
                 bptt_chunk=bestConfig.get("bptt_chunk"),
-                rollout_length=256, 
-                epochs=4, 
+                rollout_length=1024, 
+                epochs=10, 
                 hidden_dim=64,
-                max_grad_norm=0.5
+                max_grad_norm=0.5,
+                seed=mappoSeed
             )
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
             for ppoAgentI in range(self.cfg.MAPPO["agent_count"]):
@@ -812,7 +813,7 @@ class Environment:
                             bptt_chunk=bestConfig.get("bptt_chunk"),
                             spectrum_dim=26,
                             lstm_hidden=64,
-                            seed=None
+                            seed=mappoSeed + ppoAgentI + 1
                 )
                 cognitiveAgents.append(mappoAgent)
                 
@@ -1104,7 +1105,7 @@ class Environment:
                                 prevStateWithoutAgent,
                                 agent2.currentAction
                             )
-                if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, SAAAgent):
+                if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, HASAAAgent):
                     snapshot_idx = (
                         i - agent.startIndex
                     ) % self.cfg.ITERATIONS_PER_PULSE
@@ -1229,22 +1230,22 @@ class Environment:
         dfs.append((pd.DataFrame(rows), "Multi-Recording Results"))
 
         # Save the individual time-series data as well.
-        time_series_rows = []
+        # time_series_rows = []
 
-        for name, result in individual_results.items():
-            for i, (occupied, deadspace) in enumerate(zip(
-                result["occupiedBandwidth"],
-                result["deadspace"]
-            )):
-                time_series_rows.append({
-                    "Recording": name,
-                    "Iteration": i,
-                    "Occupied BW": occupied,
-                    "Deadspace": deadspace,
-                })
+        # for name, result in individual_results.items():
+        #     for i, (occupied, deadspace) in enumerate(zip(
+        #         result["occupiedBandwidth"],
+        #         result["deadspace"]
+        #     )):
+        #         time_series_rows.append({
+        #             "Recording": name,
+        #             "Iteration": i,
+        #             "Occupied BW": occupied,
+        #             "Deadspace": deadspace,
+        #         })
 
-            dfs.append((pd.DataFrame(time_series_rows), "Evaluation Time Series"))
-            self.saveToExcelFile(dfs, self.cfg.OUTPUT_DIR, self.cfg.OUTPUT_FILE)
+        #     dfs.append((pd.DataFrame(time_series_rows), "Evaluation Time Series"))
+        self.saveToExcelFile(dfs, self.cfg.OUTPUT_DIR, self.cfg.OUTPUT_FILE)
         
     def saveToExcelFile(self, dfs, output_dir, output_file):
         if output_dir:
@@ -1562,13 +1563,14 @@ class Environment:
     #     realData = None
     def producePlots(self, cognitiveAgents, allStates, observationStates, test_set_results):
         staticDataPresent = not self.cfg.SIM_MODE or any(self.cfg.AGENTS["static"].values())
-        for agent in cognitiveAgents:
+        for agentI, agent in enumerate(cognitiveAgents):
             self.generate_range_doppler_map(
                 agent=agent,
                 target_range_m=1040,
                 target_velocity_mps=10,
                 cpi_start=int(len(agent.allActions)*self.cfg.TRAIN_SPLIT)
             )
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_range_doppler_" + agent.__class__.__name__ + agentI + ".png")
 
         if self.cfg.AUTO_SAVE_LATEST:
             save_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR)
@@ -1862,7 +1864,7 @@ class Environment:
                 cbar.ax.set_yticklabels(tickLabels)
 
                 plt.tight_layout()
-                self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_occupancy.png")
+                self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_occupancy_" + datasetName + ".png")
 
             # Agent observation / transmission map
             if self.cfg.LIMIT_OBSERVATION and observationStates and observationStates[state_start:state_end]:
@@ -1929,7 +1931,7 @@ class Environment:
                 cbar.ax.set_yticklabels(tickLabels)
 
                 plt.tight_layout()
-                self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_observations.png")
+                self.save_plot(self.cfg.EXPERIMENT_NAME + "_spectrum_observations_" + datasetName + ".png")
 
 
 
@@ -2190,11 +2192,11 @@ class Environment:
         deadspace = [] # MHz
         staticAgentRNG = np.random.default_rng(self.cfg.SEED)
         self.cfg.SEED += 1
-        dqnSeed = self.cfg.SEED
+        ddrqnSeed = self.cfg.SEED
         self.cfg.SEED += 1
         ppoSeed=self.cfg.SEED
         self.cfg.SEED += 1
-        mfosSeed=self.cfg.SEED
+        evoPpoSeed=self.cfg.SEED
         self.cfg.SEED += 1
         torch.Generator(device=self.cfg.DEVICE).manual_seed(self.cfg.SEED)
 
@@ -2249,7 +2251,7 @@ class Environment:
 
         cognitiveAgents = []
         # PPO Agent Parameters
-        numPpoAgents = 135 #self.cfg.AGENTS['ppo'] # Proximal Policy Optimization
+        numPpoAgents = 0 #self.cfg.AGENTS['ppo'] # Proximal Policy Optimization
         ppoTrials = []
         ppoAgentRNG = np.random.default_rng(ppoSeed)
         for ppoAgentI in range(numPpoAgents):
@@ -2284,30 +2286,30 @@ class Environment:
                 "config": config
             })
 
-        # DQN Agent Parameters
+        # DDRQN Agent Parameters
         BANDWIDTHS = [96, 128, 160] #[32, 64, 96]
         CENTERS = np.linspace(0, self.cfg.FFT_SIZE-1, 32, dtype=int)
-        DQN_ACTIONS = []
+        DDRQN_ACTIONS = []
         for bw in BANDWIDTHS:
             for c in CENTERS:
                 start = max(0, c - bw // 2)
                 stop  = min(self.cfg.FFT_SIZE, start + bw)
                 if stop - start == bw:
-                    DQN_ACTIONS.append((start, stop))
-        numDqnAgents = 0
-        dqnTrials = []
-        dqnAgentRNG = np.random.default_rng(dqnSeed)
-        for dqnAgentI in range(numDqnAgents):
+                    DDRQN_ACTIONS.append((start, stop))
+        numDdrqnAgents = 135
+        ddrqnTrials = []
+        ddrqnAgentRNG = np.random.default_rng(ddrqnSeed)
+        for ddrqnAgentI in range(numDdrqnAgents):
             config = {
-                "lr": np.exp(dqnAgentRNG.uniform(np.log(1e-5), np.log(1e-3))),   # log-uniform
-                "gamma": dqnAgentRNG.uniform(0.9, 0.999),                        # uniform
-                "epsilon": dqnAgentRNG.uniform(0.8, 1),
-                "batch_size": dqnAgentRNG.choice([32, 64, 128])            
+                "lr": np.exp(ddrqnAgentRNG.uniform(np.log(1e-5), np.log(1e-3))),   # log-uniform
+                "gamma": ddrqnAgentRNG.uniform(0.9, 0.999),                        # uniform
+                "epsilon": ddrqnAgentRNG.uniform(0.8, 1),
+                "batch_size": ddrqnAgentRNG.choice([32, 64, 128])            
             }
-            agent = DQNAgent(actionList=DQN_ACTIONS,
+            agent = DDRQNAgent(actionList=DDRQN_ACTIONS,
                             fftSize=self.cfg.FFT_SIZE,
                             observationSize=self.cfg.OBSERVATION_BIN_SIZE,
-                            seed=dqnSeed+dqnAgentI,
+                            seed=ddrqnSeed+ddrqnAgentI,
                             cpiLen=self.cfg.CPI_LEN, 
                             iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
                             device=self.cfg.DEVICE,
@@ -2316,40 +2318,41 @@ class Environment:
                             lr=config.get("lr"), 
                             batch_size=config.get("batch_size"), 
                             binSize=self.cfg.BIN_SIZE, 
-                            startingFrequency=startingFrequency)
+                            startingFrequency=startingFrequency,
+                            fullObservation=True)
             cognitiveAgents.append(agent)
-            dqnTrials.append({
+            ddrqnTrials.append({
                 "agent": agent,
                 "config": config
             })
 
-        # Ablated M-FOS Agent Initialization
-        numAblatedMfosAgents = 0
-        ablatedMFOSTrials = []
-        mfosRNG = np.random.default_rng(mfosSeed)
-        for mfosAgentI in range(numAblatedMfosAgents):
+        # Ablated EvoPPO Agent Initialization
+        numAblatedEvoPPOAgents = 0
+        ablatedEvoPPOTrials = []
+        evoPpoRNG = np.random.default_rng(evoPpoSeed)
+        for evoPpoAgentI in range(numAblatedEvoPPOAgents):
             config = {
-                "lr": 10 ** mfosRNG.uniform(-5, -3),
-                "gamma": mfosRNG.uniform(0.9, 0.999),                        # uniform
-                "exploration_center": mfosRNG.uniform(0.01, 0.9),
-                "exploration_bw": mfosRNG.uniform(0.02, 0.15),
-                "exploration_obs": mfosRNG.uniform(0.05, 0.3),
-                "entropy_coef_tx": 10 ** mfosRNG.uniform(-4, -2),
-                "entropy_coef_obs": 10 ** mfosRNG.uniform(-4, -2)
+                "lr": 10 ** evoPpoRNG.uniform(-5, -3),
+                "gamma": evoPpoRNG.uniform(0.9, 0.999),                        # uniform
+                "exploration_center": evoPpoRNG.uniform(0.01, 0.9),
+                "exploration_bw": evoPpoRNG.uniform(0.02, 0.15),
+                "exploration_obs": evoPpoRNG.uniform(0.05, 0.3),
+                "entropy_coef_tx": 10 ** evoPpoRNG.uniform(-4, -2),
+                "entropy_coef_obs": 10 ** evoPpoRNG.uniform(-4, -2)
             }
-            agent = AblatedMFOSAgent(
+            agent = AblatedEvoPPOAgent(
                 fftSize=self.cfg.FFT_SIZE,
                 observationSize=self.cfg.OBSERVATION_BIN_SIZE,
                 cpiLen=self.cfg.CPI_LEN, 
                 iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
                 device=self.cfg.DEVICE,
                 genome=config,
-                seed=mfosSeed + mfosAgentI, #42075 is good for random genomes and weights?
+                seed=evoPpoSeed + evoPpoAgentI, #42075 is good for random genomes and weights?
                 binSize=self.cfg.BIN_SIZE, 
                 startingFrequency=startingFrequency
             )
             cognitiveAgents.append(agent)
-            ablatedMFOSTrials.append({
+            ablatedEvoPPOTrials.append({
                 "agent": agent,
                 "config": config
             })
@@ -2383,7 +2386,7 @@ class Environment:
                 ]
 
                 scores = []
-                for trial in dqnTrials:
+                for trial in ddrqnTrials:
                     reward = np.mean(
                         trial["agent"].allRewards[-12500:]
                     )
@@ -2393,13 +2396,13 @@ class Environment:
                     reverse=True
                 )
                 keep = len(scores) // 3
-                dqnTrials = [
+                ddrqnTrials = [
                     trial
                     for _, trial in scores[:keep]
                 ]
 
                 scores = []
-                for trial in ablatedMFOSTrials:
+                for trial in ablatedEvoPPOTrials:
                     reward = np.mean(
                         trial["agent"].allRewards[-12500:]
                     )
@@ -2409,9 +2412,22 @@ class Environment:
                     reverse=True
                 )
                 keep = len(scores) // 3
-                ablatedMFOSTrials = [
+                ablatedEvoPPOTrials = [
                     trial
                     for _, trial in scores[:keep]
+                ]
+                
+                activeAgents = (
+                    [trial["agent"] for trial in ppoTrials]
+                    + [trial["agent"] for trial in ddrqnTrials]
+                    + [trial["agent"] for trial in ablatedEvoPPOTrials]
+                )
+
+                activeAgentIDs = {id(agent) for agent in activeAgents}
+
+                cognitiveAgents = [
+                    agent for agent in cognitiveAgents
+                    if id(agent) in activeAgentIDs
                 ]
 
             if i % 100_000 == 0:
@@ -2477,7 +2493,7 @@ class Environment:
                     for agent2 in cognitiveAgents:
                         if agent != agent2 and agent2.isTransmitting:
                             prevStateWithoutAgent = self.updateStateInterval(prevStateWithoutAgent, agent2.currentAction)
-                if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, SAAAgent):
+                if self.cfg.LIMIT_OBSERVATION and not isinstance(agent, HASAAAgent):
                     snapshot_idx = (i - agent.startIndex) % self.cfg.ITERATIONS_PER_PULSE
                     offset_idx = min(
                         snapshot_idx * agent.observationCenterCount // self.cfg.ITERATIONS_PER_PULSE,
@@ -2528,7 +2544,7 @@ class Environment:
 
         scores = []
 
-        for trial in dqnTrials:
+        for trial in ddrqnTrials:
             agent = trial["agent"]
             reward = np.mean(agent.allRewards)
             scores.append((reward, trial))
@@ -2536,7 +2552,7 @@ class Environment:
         scores.sort(key=lambda x: x[0], reverse=True)
 
         print("\n==============================")
-        print("Top 5 DQN Hyperparameter Trials")
+        print("Top 5 DDRQN Hyperparameter Trials")
         print("==============================")
 
         print("\nRank | Reward | Learning Rate | Gamma | Epsilon | Batch Size")
@@ -2555,7 +2571,7 @@ class Environment:
 
         scores = []
 
-        for trial in ablatedMFOSTrials:
+        for trial in ablatedEvoPPOTrials:
             agent = trial["agent"]
             reward = np.mean(agent.allRewards)
             scores.append((reward, trial))
@@ -2563,7 +2579,7 @@ class Environment:
         scores.sort(key=lambda x: x[0], reverse=True)
 
         print("\n==============================")
-        print("Top 5 Ablated M-FOS Hyperparameter Trials")
+        print("Top 5 Ablated Evo-PPO Hyperparameter Trials")
         print("==============================")
 
         print("\nRank | Reward | Learning Rate | Gamma | Exploration Center | Exploration BW | Exploration Obs | entropy Tx | Entropy Obs")

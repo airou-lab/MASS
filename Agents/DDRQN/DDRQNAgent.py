@@ -1,11 +1,11 @@
-from Agents.DQN.SpectrumDQN import SpectrumDQN
-from Agents.DQN.ReplayBuffer import ReplayBuffer
+from Agents.DDRQN.SpectrumDDRQN import SpectrumDDRQN
+from Agents.DDRQN.ReplayBuffer import ReplayBuffer
 import torch
 import torch.nn as nn
 import numpy as np
 from Agents.CognitiveAgent import CognitiveAgent
 
-class DQNAgent(CognitiveAgent):
+class DDRQNAgent(CognitiveAgent):
     def __init__(
             self, 
             actionList, 
@@ -40,7 +40,7 @@ class DQNAgent(CognitiveAgent):
         self.device = device
         self.observationSize = observationSize
 
-        self.policy = SpectrumDQN(
+        self.policy = SpectrumDDRQN(
             observationSize=observationSize, 
             spectrum_dim=spectrum_dim,
             num_snapshots=iterationsPerPulse,
@@ -50,7 +50,7 @@ class DQNAgent(CognitiveAgent):
             q_state_count=len(actionList),
             fullObservation=fullObservation
         ).to(device)
-        self.target = SpectrumDQN(
+        self.target = SpectrumDDRQN(
             observationSize=observationSize, 
             spectrum_dim=spectrum_dim,
             num_snapshots=iterationsPerPulse,
@@ -90,8 +90,8 @@ class DQNAgent(CognitiveAgent):
 
         self.state_t = state_np.copy()
 
-        state_tensor = torch.tensor(
-            self.state_t,
+        state_tensor = torch.as_tensor(
+            state_np,
             dtype=torch.float32,
             device=self.device
         ).unsqueeze(0).unsqueeze(0)
@@ -255,22 +255,27 @@ class DQNAgent(CognitiveAgent):
         prev_action_next = batch["prev_action_next"]
         cpi_next = batch["cpi_next"]
 
-        # Full observation does not use observation-center inputs.
-        if self.fullObservation:
-            centers_input = None
-            centers_next_input = None
-        else:
-            centers_input = centers
-            centers_next_input = centers_next
+        # Combine current and next states
+        combined_states = torch.cat([s, s_next], dim=0)
+        combined_prev_actions = torch.cat([prev_action, prev_action_next], dim=0)
+        combined_cpi = torch.cat([cpi, cpi_next], dim=0)
 
-        # Online Q-values for current states
-        q_values, _ = self.policy(
-            pulse_seq_batch=s,
-            prevAction=prev_action,
-            observationCenters=centers_input,
-            cpiIndices=cpi,
+        if self.fullObservation:
+            combined_centers = None
+            centers_next = None
+        else:
+            combined_centers = torch.cat([centers, centers_next], dim=0)
+
+        # Single online forward pass
+        combined_q, _ = self.policy(
+            pulse_seq_batch=combined_states,
+            prevAction=combined_prev_actions,
+            observationCenters=combined_centers,
+            cpiIndices=combined_cpi,
             hidden=None
         )
+
+        q_values, next_q_online = combined_q.chunk(2, dim=0)
 
         # Select Q(s_t, a_t)
         q = q_values.gather(
@@ -280,26 +285,12 @@ class DQNAgent(CognitiveAgent):
 
         # Double DQN target
         with torch.no_grad():
+            next_actions = next_q_online.argmax(dim=-1, keepdim=True)
 
-            # Online network selects the next action.
-            next_q_online, _ = self.policy(
-                pulse_seq_batch=s_next,
-                prevAction=prev_action_next,
-                observationCenters=centers_next_input,
-                cpiIndices=cpi_next,
-                hidden=None
-            )
-
-            next_actions = next_q_online.argmax(
-                dim=-1,
-                keepdim=True
-            )
-
-            # Target network evaluates the selected action.
             next_q_target, _ = self.target(
                 pulse_seq_batch=s_next,
                 prevAction=prev_action_next,
-                observationCenters=centers_next_input,
+                observationCenters=centers_next,
                 cpiIndices=cpi_next,
                 hidden=None
             )

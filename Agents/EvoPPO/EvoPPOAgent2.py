@@ -464,9 +464,7 @@ class RecurrentSpectrumPPO(nn.Module):
             )
             # Convert TX action
             if not obs_only:
-                tx_action = torch.tanh(
-                    tx_raw_action
-                )
+                tx_action = torch.tanh(tx_raw_action)
                 center = tx_action[0, 0].item()
                 bandwidth = (tx_action[0, 1].item() + 1) / 2
 
@@ -1446,7 +1444,7 @@ class RecurrentSpectrumPPO(nn.Module):
             self.next_log_action += self.log_every
     
 
-class MFOSIndividual:
+class EvoPPOIndividual:
     def __init__(self, genome):
         self.genome = copy.deepcopy(genome)
         self.reward_history = []
@@ -1458,7 +1456,7 @@ class MFOSIndividual:
     def record_reward(self, reward):
         self.reward_history.append(reward)
     
-class MFOSAgent(CognitiveAgent):
+class EvoPPOAgent(CognitiveAgent):
     def __init__(
         self,
         population_size,
@@ -1503,7 +1501,7 @@ class MFOSAgent(CognitiveAgent):
         self.population = []
         if base_genome is None:
             for _ in range(population_size):
-                individual = MFOSIndividual(random_genome(self.np_rng))
+                individual = EvoPPOIndividual(random_genome(self.np_rng))
                 self.population.append(individual)
 
             # Build only the initial policy
@@ -1525,7 +1523,7 @@ class MFOSAgent(CognitiveAgent):
                 batch_size=batch_size
             )
         else:
-            base_individual = MFOSIndividual(base_genome)
+            base_individual = EvoPPOIndividual(base_genome)
             self.policy = RecurrentSpectrumPPO(
                 genome=base_genome,
                 fftSize=fftSize,
@@ -1549,7 +1547,7 @@ class MFOSAgent(CognitiveAgent):
             for _ in range(population_size-1):
                 mutated = copy.deepcopy(base_genome)
                 self._mutate_genome(mutated)
-                individual = MFOSIndividual(
+                individual = EvoPPOIndividual(
                     mutated
                 )
                 self.population.append(individual)
@@ -1866,7 +1864,7 @@ class MFOSAgent(CognitiveAgent):
         # Fresh genomes
         for _ in range(fresh_count):
             new_population.append(
-                MFOSIndividual(random_genome(self.np_rng))
+                EvoPPOIndividual(random_genome(self.np_rng))
             )
 
         # Initialize the next generation.
@@ -2096,10 +2094,10 @@ def random_genome(np_rng):
     }
     
 
-class AblatedMFOSAgent(CognitiveAgent):
+class AblatedEvoPPOAgent(CognitiveAgent):
     """
-    Ablated MFOS agent:
-    Uses the same recurrent PPO policy as MFOSAgent, but without
+    Ablated EvoPPO agent:
+    Uses the same recurrent PPO policy as EvoPPOAgent, but without
     genetic algorithm optimization. Hyperparameters remain fixed.
     """
 

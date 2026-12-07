@@ -458,7 +458,7 @@ class RNN(nn.Module):
         self.seed = checkpoint["seed"]
 
 # Individual Genome for Genetic Alorithm
-class MFOSIndividual:
+class EvoPPOIndividual:
     def __init__(self, genome):
         self.genome = genome
         self.reward_history = []
@@ -468,7 +468,7 @@ class MFOSIndividual:
         self.reward_history.append(reward)
     
 # M-FOS GENETIC ALGORITHM OUTER LOOP (Meta-Learning)
-class MFOSAgent(CognitiveAgent):
+class EvoPPOAgent(CognitiveAgent):
 
     def __init__(
         self,
@@ -508,7 +508,7 @@ class MFOSAgent(CognitiveAgent):
         self.population = []
         if base_genome is None:
             for _ in range(population_size):
-                individual = MFOSIndividual(random_genome(self.np_rng))
+                individual = EvoPPOIndividual(random_genome(self.np_rng))
                 self.population.append(individual)
 
             # Build only the initial policy
@@ -524,7 +524,7 @@ class MFOSAgent(CognitiveAgent):
                 fullObservation=fullObservation
             )
         else:
-            base_individual = MFOSIndividual(base_genome)
+            base_individual = EvoPPOIndividual(base_genome)
             self.policy = RNN(base_genome, 
                               fftSize=fftSize, 
                               observationSize=observationSize, 
@@ -541,7 +541,7 @@ class MFOSAgent(CognitiveAgent):
             for _ in range(population_size-1):
                 mutated = copy.deepcopy(base_genome)
                 self._mutate_genome(mutated)
-                individual = MFOSIndividual(
+                individual = EvoPPOIndividual(
                     mutated
                 )
                 self.population.append(individual)
@@ -699,7 +699,7 @@ class MFOSAgent(CognitiveAgent):
         # Fresh species (self.fresh_fraction%)
         for _ in range(fresh_count):
 
-            new_individual = MFOSIndividual(
+            new_individual = EvoPPOIndividual(
                 random_genome(self.np_rng)
             )
 
@@ -868,7 +868,7 @@ def random_genome(np_rng):
     return g
     
 # Ablated Agent that only uses inner policy
-class AblatedMFOSAgent(CognitiveAgent):
+class AblatedEvoPPOAgent(CognitiveAgent):
     def __init__(self, 
         currentAction=None, 
         fftSize=1024,

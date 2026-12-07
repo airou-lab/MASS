@@ -3,7 +3,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
-class SpectrumDQN(nn.Module):
+class SpectrumDDRQN(nn.Module):
     def __init__(
         self,
         observationSize,

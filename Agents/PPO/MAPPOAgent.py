@@ -20,7 +20,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.distributions import Normal
+from Agents.Util.NormalWithRNG import NormalWithRNG
 from Agents.PPO.PPOAgent import PPOAgent
 
 
@@ -494,10 +494,15 @@ class MAPPOCoordinator:
         rollout_length=256,
         epochs=4,
         hidden_dim=128,
-        max_grad_norm=0.5
+        max_grad_norm=0.5,
+        seed=None
     ):
         self.num_agents = int(num_agents)
         self.device = torch.device(device)
+        self.seed = seed
+        self.torchRng = torch.Generator(device=device)
+        if seed is not None:
+            self.torchRng.manual_seed(seed)
 
         self.fullObservation = bool(fullObservation)
         self.observationSize = int(observationSize)
@@ -906,7 +911,10 @@ class MAPPOCoordinator:
             agent.policy.train()
 
         for epoch in range(self.epochs):
-            order = torch.randperm(num_transitions)
+            order = torch.randperm(
+                num_transitions,
+                generator=self.torchRng
+            )
             for start in range(0, num_transitions, self.batch_size):
                 ids = order[
                     start:start + self.batch_size
@@ -995,7 +1003,7 @@ class MAPPOCoordinator:
                                 for j in tx_indices
                             ], dim=0).to(self.device).reshape(-1)
 
-                            tx_dist = Normal(
+                            tx_dist = NormalWithRNG(
                                 tx_mu[indices],
                                 tx_log_std[indices].exp()
                             )
@@ -1062,7 +1070,7 @@ class MAPPOCoordinator:
                                     for j in obs_indices
                                 ], dim=0).to(self.device).reshape(-1)
 
-                                obs_dist = Normal(
+                                obs_dist = NormalWithRNG(
                                     obs_mu_t[indices],
                                     obs_log_std_t[indices].exp()
                                 )
@@ -1513,7 +1521,7 @@ class MAPPOAgent(PPOAgent):
                     )
                 )
 
-            obs_dist = Normal(obs_mu, obs_std)
+            obs_dist = NormalWithRNG(obs_mu, obs_std)
             obs_action = torch.tanh(obs_raw_action)
 
             if not self.eval_mode:
@@ -1536,7 +1544,7 @@ class MAPPOAgent(PPOAgent):
         if not obs_only:
 
             tx_std = tx_log_std.exp()
-            tx_dist = Normal(tx_mu, tx_std)
+            tx_dist = NormalWithRNG(tx_mu, tx_std)
 
             if self.eval_mode:
                 tx_raw_action = tx_mu

@@ -56,11 +56,11 @@ def parse_args():
     agents.add_argument("--static-rectangular", type=int)
 
     agents.add_argument("--random-start", type=int)
-    agents.add_argument("--saa", type=int)
+    agents.add_argument("--hasaa", type=int)
     agents.add_argument("--ppo", type=int)
-    agents.add_argument("--dqn", type=int)
-    agents.add_argument("--mfos", type=int)
-    agents.add_argument("--ablated-mfos", type=int)
+    agents.add_argument("--ddrqn", type=int)
+    agents.add_argument("--evo-ppo", type=int)
+    agents.add_argument("--ablated-evo-ppo", type=int)
     agents.add_argument("--mappo", type=int)
 
     # PPO
@@ -78,23 +78,23 @@ def parse_args():
     mappo = parser.add_argument_group("MAPPO")
     mappo.add_argument("--mappo-agent-count", type=int)
 
-    # DQN
-    dqn = parser.add_argument_group("DQN")
+    # DDRQN
+    ddrqn = parser.add_argument_group("DDRQN")
 
-    dqn.add_argument("--dqn-memory-size", type=int)
-    dqn.add_argument("--dqn-batch-size", type=int)
-    dqn.add_argument("--dqn-gamma", type=float)
-    dqn.add_argument("--dqn-lr", type=float)
-    dqn.add_argument("--dqn-target-update", type=int)
-    dqn.add_argument("--dqn-hidden-layers", type=int, nargs="+")
+    ddrqn.add_argument("--ddrqn-memory-size", type=int)
+    ddrqn.add_argument("--ddrqn-batch-size", type=int)
+    ddrqn.add_argument("--ddrqn-gamma", type=float)
+    ddrqn.add_argument("--ddrqn-lr", type=float)
+    ddrqn.add_argument("--ddrqn-target-update", type=int)
+    ddrqn.add_argument("--ddrqn-hidden-layers", type=int, nargs="+")
 
-    # MFOS
-    mfos = parser.add_argument_group("MFOS")
+    # EVO_PPO
+    evo_ppo = parser.add_argument_group("EVO_PPO")
 
-    mfos.add_argument("--mfos-population-size", type=int)
-    mfos.add_argument("--mfos-mutation-scale", type=float)
-    mfos.add_argument("--mfos-elite-fraction", type=float)
-    mfos.add_argument("--mfos-fresh-fraction", type=float)
+    evo_ppo.add_argument("--evo-ppo-population-size", type=int)
+    evo_ppo.add_argument("--evo-ppo-mutation-scale", type=float)
+    evo_ppo.add_argument("--evo-ppo-elite-fraction", type=float)
+    evo_ppo.add_argument("--evo-ppo-fresh-fraction", type=float)
 
     # REWARD
     reward = parser.add_argument_group("Reward")
@@ -183,11 +183,11 @@ def apply_overrides(args):
         "static_pulsed": ("static", "pulsed"),
         "static_rectangular": ("static", "rectangular"),
         "random_start": (None, "random_start"),
-        "saa": (None, "saa"),
+        "hasaa": (None, "hasaa"),
         "ppo": (None, "ppo"),
-        "dqn": (None, "dqn"),
-        "mfos": (None, "mfos"),
-        "ablated_mfos": (None, "ablated_mfos"),
+        "ddrqn": (None, "ddrqn"),
+        "evo_ppo": (None, "evo_ppo"),
+        "ablated_evo_ppo": (None, "ablated_evo_ppo"),
         "mappo": (None, "mappo"),
     }
 
@@ -214,19 +214,19 @@ def apply_overrides(args):
         "MAPPO": {
             "agent_count": args.mappo_agent_count,
         },
-        "DQN": {
-            "memory_size": args.dqn_memory_size,
-            "batch_size": args.dqn_batch_size,
-            "gamma": args.dqn_gamma,
-            "lr": args.dqn_lr,
-            "target_update": args.dqn_target_update,
-            "hidden_layers": args.dqn_hidden_layers,
+        "DDRQN": {
+            "memory_size": args.ddrqn_memory_size,
+            "batch_size": args.ddrqn_batch_size,
+            "gamma": args.ddrqn_gamma,
+            "lr": args.ddrqn_lr,
+            "target_update": args.ddrqn_target_update,
+            "hidden_layers": args.ddrqn_hidden_layers,
         },
-        "MFOS": {
-            "population_size": args.mfos_population_size,
-            "mutation_scale": args.mfos_mutation_scale,
-            "elite_fraction": args.mfos_elite_fraction,
-            "fresh_fraction": args.mfos_fresh_fraction,
+        "EVO_PPO": {
+            "population_size": args.evo_ppo_population_size,
+            "mutation_scale": args.evo_ppo_mutation_scale,
+            "elite_fraction": args.evo_ppo_elite_fraction,
+            "fresh_fraction": args.evo_ppo_fresh_fraction,
         },
         "REWARD": {
             "collision_ratio": args.reward_collision_ratio,
@@ -304,7 +304,7 @@ def build_experiment_filename():
                         f"{group}-{agent_name}{count}"
                     )
 
-        # Top-level agents, such as PPO, DQN, and MFOS.
+        # Top-level agents, such as PPO, DDRQN, and EVO_PPO.
         elif agents is not None and agents > 0:
             selected_agents.append(f"{group}{agents}")
 
@@ -328,11 +328,16 @@ def main():
     apply_overrides(args)
 
     if args.output_file is None:
+        config.EXPERIMENT_NAME = build_experiment_filename()
         config.OUTPUT_FILE = os.path.join(
             config.OUTPUT_DIR,
-            build_experiment_filename()
+            config.EXPERIMENT_NAME
         )
-    
+        config.EXPERIMENT_NAME = config.EXPERIMENT_NAME.removesuffix(".xlsx")
+    else:
+        expName = os.path.basename(args.output_file)
+        expName = expName.removesuffix(".xlsx")
+        config.EXPERIMENT_NAME = expName
     # Configure Matplotlib BEFORE importing Environment
     if config.HEADLESS:
         matplotlib.use("Agg")

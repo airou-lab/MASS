@@ -1,7 +1,7 @@
 from Agents.CognitiveAgent import CognitiveAgent
 import numpy as np
 
-class SAAAgent(CognitiveAgent):
+class HASAAAgent(CognitiveAgent):
     def __init__(self, currentAction=None, fftSize=1024, cpiLen=256, startIndex=0, 
                  binSize=10.24, startingFrequency=2400, pulsesPerAction=1, fullObservation=False):
 

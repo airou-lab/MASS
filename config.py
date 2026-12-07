@@ -1,6 +1,6 @@
 # GENERAL EXECUTION SETTINGS
 SIM_MODE = False          # True = synthetic, False = live spectrum
-MULTI_AGENT = True
+MULTI_AGENT = False
 EVAL_MODE = False
 RANDOM_START_INDICES = False
 
@@ -35,12 +35,7 @@ SHUFFLE_TRAIN_BLOCKS = True
 # is relative to the recording's own frequency range.
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
-# Existing settings
-SIM_MODE = False
-MULTI_AGENT = True
-EVAL_MODE = False
-
-EXPERIMENT_NAME = "all" + "_" + DATA_CHOICE
+EXPERIMENT_NAME = "test" + "_" + DATA_CHOICE
 OUTPUT_FILE = "./Output/agent_eval_summary_" + EXPERIMENT_NAME + ".xlsx"
 
 SPECTRUM_FILES = {
@@ -93,11 +88,11 @@ AGENTS = {
         "rectangular": 0
     },
     "random_start": 0,
-    "saa": 0,
+    "hasaa": 0,
     "ppo": 0,
-    "dqn": 0,
-    "mfos": 0,
-    "ablated_mfos": 0,
+    "ddrqn": 0,
+    "evo_ppo": 0,
+    "ablated_evo_ppo": 0,
     "mappo": 0
 }
 
@@ -116,8 +111,8 @@ MAPPO = {
     "agent_count": 3
 }
 
-# DQN
-DQN = {
+# DDRQN
+DDRQN = {
     "memory_size": 2000,
     "batch_size": 32,
     "gamma": 0.9,
@@ -126,8 +121,8 @@ DQN = {
     "hidden_layers": [256, 128, 84]
 }
 
-# MFOS
-MFOS = {
+# EvoPPO
+EVO_PPO = {
     "population_size": 5,
     "mutation_scale": 0.05,
     "elite_fraction": 0.4,
