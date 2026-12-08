@@ -8,6 +8,7 @@ from Agents.CognitiveAgent import CognitiveAgent
 class RecurrentSpectrumPPO(nn.Module):
     def __init__(
         self,
+        device="cpu",
         observationSize=1024,
         spectrum_dim=26,
         lstm_hidden=64,
@@ -19,6 +20,7 @@ class RecurrentSpectrumPPO(nn.Module):
         super().__init__()
         self.action_dim = action_dim
         self.fullObservation = fullObservation
+        self.device = device
 
         # Spectrum embedding + optional observation center + time position
         extra_features = 1 if fullObservation else 2
@@ -249,6 +251,7 @@ class PPOAgent(CognitiveAgent):
         if policy is None:
             if seed == None:
                 self.policy = RecurrentSpectrumPPO(
+                    device=device,
                     observationSize=observationSize, 
                     action_dim=(2 if fullObservation else 2 + observationCenterCount), 
                     num_snapshots=iterationsPerPulse*pulsesPerAction, 
@@ -258,6 +261,7 @@ class PPOAgent(CognitiveAgent):
                 state = torch.random.get_rng_state()
                 torch.manual_seed(seed)
                 self.policy = RecurrentSpectrumPPO(
+                    device=device,
                     observationSize=observationSize, 
                     action_dim=(2 if fullObservation else 2 + observationCenterCount), 
                     num_snapshots=iterationsPerPulse*pulsesPerAction, 

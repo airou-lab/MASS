@@ -558,7 +558,7 @@ class RecurrentSpectrumPPO(nn.Module):
             newObservationCenters = None if self.fullObservation else newObservationCenters
             return tx_action, newObservationCenters
 
-    def update(self, lastPulseStates):
+    def update(self, lastPulseStates, currentObservationCenters, observationCentersPerIteration, currentAction, fftSize, cpiIndex):
     
         if len(self.rewards) < self.horizon:
             return
@@ -618,7 +618,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
         # Bootstrap value
         with torch.no_grad():
-            new_state_np = np.stack(self.lastPulseStates)
+            new_state_np = np.stack(lastPulseStates)
 
             next_state = torch.as_tensor(
                 new_state_np,
@@ -628,7 +628,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
             if not self.fullObservation:
                 observationCentersTensor = torch.tensor(
-                    self.getObservationCenters(len(new_state_np)),
+                    observationCentersPerIteration,
                     dtype=torch.float32,
                     device=self.device
                 ).view(1, 1, len(new_state_np), 1)
@@ -636,16 +636,15 @@ class RecurrentSpectrumPPO(nn.Module):
                 observationCentersTensor = None
     
             # Previous action
-            if self.currentAction is not None:
+            if currentAction is not None:
                 prev_action = [
-                    self.currentAction[0] / self.fftSize,
-                    self.currentAction[1] / self.fftSize,
+                    currentAction[0] / fftSize,
+                    currentAction[1] / fftSize,
                 ]
                 if not self.fullObservation:
-                    prev_action.extend(obs_center for obs_center in self.currentObservationCenters)
+                    prev_action.extend(obs_center for obs_center in currentObservationCenters)
             else:
-                action_dim = (2 if self.fullObservation else 2 + self.observationCenterCount)
-                prev_action = [0.0] * action_dim
+                prev_action = [0.0] * self.action_dim
     
             prev_action_tensor = torch.tensor(
                 prev_action,
@@ -655,7 +654,7 @@ class RecurrentSpectrumPPO(nn.Module):
     
             # CPI index
             i_pulse_tensor = torch.tensor(
-                1.0 if self.cpiIndex == 0 else 0.0,
+                1.0 if cpiIndex == 0 else 0.0,
                 dtype=torch.float32,
                 device=self.device
             ).view(1, 1, 1)
@@ -1669,7 +1668,7 @@ class EvoPPOAgent(CognitiveAgent):
         self.policy.record_reward(reward, done=done)
 
     def update(self):
-        self.policy.update(self.lastPulseStates)
+        self.policy.update(self.lastPulseStates, self.currentObservationCenters, self.getObservationCenters(len(self.lastPulseStates)), self.currentAction, self.fftSize, self.cpiIndex)
 
     def finish_individual(self):
         individual = self.current_individual()
@@ -2226,7 +2225,8 @@ class AblatedEvoPPOAgent(CognitiveAgent):
 
     def update(self):
         if not self.eval_mode:
-            self.policy.update(self.lastPulseStates)
+                self.policy.update(self.lastPulseStates, self.currentObservationCenters, self.getObservationCenters(len(self.lastPulseStates)), self.currentAction, self.fftSize, self.cpiIndex)
+
 
     def storeAndUpdate(self, done=False):
         if self.eval_mode:
