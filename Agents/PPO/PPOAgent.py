@@ -75,6 +75,8 @@ class RecurrentSpectrumPPO(nn.Module):
         # Critic head
         self.value = nn.Linear(lstm_hidden, 1)
 
+        self.to(self.device)
+
         self._init_weights()
 
     def _init_weights(self):

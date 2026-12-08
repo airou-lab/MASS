@@ -49,6 +49,8 @@ class RecurrentSpectrumPPO(nn.Module):
             fullObservation=fullObservation
         )
 
+        self.to(self.device)
+
         self.optimizer = torch.optim.Adam(
             self.parameters(),
             lr=self.genome["lr"],
@@ -2139,6 +2141,7 @@ class AblatedEvoPPOAgent(CognitiveAgent):
         seed=0,
         startIndex=0,
         binSize=10.24,
+        horizon=1024,
         startingFrequency=2400,
         pulsesPerAction=1,
         fullObservation=False,
@@ -2181,7 +2184,7 @@ class AblatedEvoPPOAgent(CognitiveAgent):
             genome=self.genome,
             seed=seed,
             device=device,
-            horizon=rollout_len,
+            horizon=horizon,
             bptt_chunk=bptt_chunk,
             observationSize=observationSize,
             spectrum_dim=26,

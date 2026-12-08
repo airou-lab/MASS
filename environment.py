@@ -741,6 +741,7 @@ class Environment:
                 seed=ablatedEvoPpoSeed + evoPpoAgentI, #42075 is good for random genomes and weights?
                 startIndex=startIndex, 
                 binSize=self.cfg.BIN_SIZE, 
+                horizon=1024,
                 startingFrequency=startingFrequency, 
                 pulsesPerAction=self.cfg.PULSES_PER_ACTION,
                 fullObservation=(not self.cfg.LIMIT_OBSERVATION)
