@@ -616,7 +616,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
         # Bootstrap value
         with torch.no_grad():
-            new_state_np = np.stack(lastPulseStates)
+            new_state_np = np.stack(self.lastPulseStates)
 
             next_state = torch.as_tensor(
                 new_state_np,
@@ -624,23 +624,46 @@ class RecurrentSpectrumPPO(nn.Module):
                 device=device
             ).unsqueeze(0).unsqueeze(0)
 
-            last_prevAction = (prevActions[-1].view(1, 1, -1))
-
             if not self.fullObservation:
-                last_observationCenters = (observationCenters[-1:].unsqueeze(0))
+                observationCentersTensor = torch.tensor(
+                    self.getObservationCenters(len(new_state_np)),
+                    dtype=torch.float32,
+                    device=self.device
+                ).view(1, 1, len(new_state_np), 1)
             else:
-                last_observationCenters = None
+                observationCentersTensor = None
+    
+            # Previous action
+            if self.currentAction is not None:
+                prev_action = [
+                    self.currentAction[0] / self.fftSize,
+                    self.currentAction[1] / self.fftSize,
+                ]
+                if not self.fullObservation:
+                    prev_action.extend(obs_center for obs_center in self.currentObservationCenters)
+            else:
+                action_dim = (2 if self.fullObservation else 2 + self.observationCenterCount)
+                prev_action = [0.0] * action_dim
+    
+            prev_action_tensor = torch.tensor(
+                prev_action,
+                dtype=torch.float32,
+                device=self.device
+            ).view(1, 1, -1)
+    
+            # CPI index
+            i_pulse_tensor = torch.tensor(
+                1.0 if self.cpiIndex == 0 else 0.0,
+                dtype=torch.float32,
+                device=self.device
+            ).view(1, 1, 1)
 
-            last_cpiIndex = (cpiIndices[-1].view(1, 1, 1))
-
-            last_hidden = self.hiddens[-1]
-
-            policy_output = self.forward(
+            policy_output = self.policy(
                 next_state,
-                last_prevAction,
-                last_observationCenters,
-                last_cpiIndex,
-                last_hidden
+                prev_action_tensor,
+                observationCentersTensor,
+                i_pulse_tensor,
+                self.hidden
             )
 
             if self.fullObservation:
@@ -1474,6 +1497,7 @@ class EvoPPOAgent(CognitiveAgent):
         observationCenterCount=3, 
         startIndex=0,
         binSize=10.24, 
+        horizon=1024,
         startingFrequency=2400,
         pulsesPerAction=1, 
         fullObservation=False,
@@ -1493,8 +1517,8 @@ class EvoPPOAgent(CognitiveAgent):
         self.fresh_fraction = fresh_fraction
 
         self.np_rng = np.random.default_rng(seed)
-        target_rollout_len = max(int(32 / self.pulsesPerAction), 1)
-        rollout_len = max(bptt_chunk, int(np.ceil(target_rollout_len / bptt_chunk)) * bptt_chunk)
+        # target_rollout_len = max(int(32 / self.pulsesPerAction), 1)
+        # rollout_len = max(bptt_chunk, int(np.ceil(target_rollout_len / bptt_chunk)) * bptt_chunk)
 
         action_dim = 2 if fullObservation else 2 + observationCenterCount
 
@@ -1510,7 +1534,7 @@ class EvoPPOAgent(CognitiveAgent):
                 fftSize=fftSize,
                 seed=seed,
                 device=device,
-                horizon=rollout_len,
+                horizon=horizon,
                 bptt_chunk=bptt_chunk,
                 observationSize=observationSize,
                 spectrum_dim=26,
@@ -1529,7 +1553,7 @@ class EvoPPOAgent(CognitiveAgent):
                 fftSize=fftSize,
                 seed=seed,
                 device=device,
-                horizon=rollout_len,
+                horizon=horizon,
                 bptt_chunk=bptt_chunk,
                 observationSize=observationSize,
                 spectrum_dim=26,
@@ -2079,7 +2103,7 @@ class EvoPPOAgent(CognitiveAgent):
 def random_genome(np_rng):
     return {
         # Optimizer
-        "lr": 10 ** np_rng.uniform(-5, -3),
+        "lr": 10 ** np_rng.uniform(-5, -3.5),
 
         # GAE
         "gamma": np_rng.uniform(0.95, 0.999),
@@ -2140,8 +2164,8 @@ class AblatedEvoPPOAgent(CognitiveAgent):
 
         self.np_rng = np.random.default_rng(seed)
 
-        target_rollout_len = max(int(32 / self.pulsesPerAction), 1)
-        rollout_len = max(bptt_chunk, int(np.ceil(target_rollout_len / bptt_chunk)) * bptt_chunk)
+        # target_rollout_len = max(int(32 / self.pulsesPerAction), 1)
+        # rollout_len = max(bptt_chunk, int(np.ceil(target_rollout_len / bptt_chunk)) * bptt_chunk)
 
         action_dim = (
             2 if fullObservation
