@@ -1668,7 +1668,11 @@ class EvoPPOAgent(CognitiveAgent):
         self.policy.record_reward(reward, done=done)
 
     def update(self):
-        self.policy.update(self.lastPulseStates, self.currentObservationCenters, self.getObservationCenters(len(self.lastPulseStates)), self.currentAction, self.fftSize, self.cpiIndex)
+        observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
+        
+        self.policy.update(self.lastPulseStates, self.currentObservationCenters, 
+                           observation_centers, self.currentAction, self.fftSize, 
+                           self.cpiIndex)
 
     def finish_individual(self):
         individual = self.current_individual()
