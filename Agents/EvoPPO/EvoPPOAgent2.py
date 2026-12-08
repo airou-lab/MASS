@@ -2229,7 +2229,9 @@ class AblatedEvoPPOAgent(CognitiveAgent):
 
     def update(self):
         if not self.eval_mode:
-                self.policy.update(self.lastPulseStates, self.currentObservationCenters, self.getObservationCenters(len(self.lastPulseStates)), self.currentAction, self.fftSize, self.cpiIndex)
+            observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
+        
+            self.policy.update(self.lastPulseStates, self.currentObservationCenters, observation_centers, self.currentAction, self.fftSize, self.cpiIndex)
 
 
     def storeAndUpdate(self, done=False):
