@@ -112,10 +112,11 @@ class RecurrentMAPPOActor(nn.Module):
                 tx_log_std,
                 obs_mu,
                 obs_log_std,
+                lstm_out,
                 hidden
             )
 
-        return tx_mu, tx_log_std, hidden
+        return tx_mu, tx_log_std, lstm_out, hidden
 
 class RecurrentObservationEncoder(nn.Module):
     """Recurrent encoder for one radar's observation history."""
@@ -305,169 +306,29 @@ class RecurrentObservationEncoder(nn.Module):
 
 
 class CentralizedMAPPOCritic(nn.Module):
-    """Centralized recurrent critic with individual agent values.
-
-    Inputs:
-        pulse_seq_batch:
-            (B,T,N,S,observationSize)
-
-        prevActions:
-            (B,T,N,action_dim)
-
-        observationCenters:
-            (B,T,N,S,1), when partially observed
-
-        cpiIndices:
-            (B,T,N,1)
-
-    Output:
-        values:
-            (B,T,N)
-    """
-
     def __init__(
         self,
         num_agents,
-        observationSize=1024,
-        spectrum_dim=26,
-        lstm_hidden=64,
-        action_dim=6,
-        num_heads=3,
-        num_snapshots=20,
-        fullObservation=False,
-        hidden_dim=256
+        lstm_hidden=64
     ):
         super().__init__()
 
-        self.num_agents = int(num_agents)
-        self.lstm_hidden = lstm_hidden
-        self.fullObservation = fullObservation
+        joint_dim = num_agents * lstm_hidden
 
-        # Independent observation-history encoder for each radar.
-        self.agent_encoders = nn.ModuleList([
-            RecurrentObservationEncoder(
-                observationSize=observationSize,
-                spectrum_dim=spectrum_dim,
-                lstm_hidden=lstm_hidden,
-                action_dim=action_dim,
-                num_heads=num_heads,
-                num_snapshots=num_snapshots,
-                fullObservation=fullObservation
-            )
-            for _ in range(self.num_agents)
-        ])
-
-        # Concatenated representation of all agents.
-        joint_dim = self.num_agents * lstm_hidden
-
-        # Centralized value network.
-        self.value = nn.Sequential(
-            nn.Linear(joint_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.Tanh(),
-
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Tanh(),
-
-            nn.Linear(hidden_dim, self.num_agents)
+        self.value = nn.Linear(
+            joint_dim,
+            num_agents
         )
 
-    def forward(
-        self,
-        pulse_seq_batch,
-        prevActions,
-        observationCenters=None,
-        cpiIndices=None,
-        hidden=None
-    ):
-        """
-        pulse_seq_batch:
-            (B,T,N,S,observationSize)
+    def forward(self, agent_features):
 
-        prevActions:
-            (B,T,N,action_dim)
-
-        observationCenters:
-            (B,T,N,S,1)
-
-        cpiIndices:
-            (B,T,N,1)
-
-        hidden:
-            Tuple of (h,c), each (1,B,N,lstm_hidden)
-
-        Returns:
-            values: (B,T,N)
-            hidden: Tuple of (h,c), each (1,B,N,lstm_hidden)
-        """
-
-        if pulse_seq_batch.ndim != 5:
-            raise ValueError(
-                "Expected pulse_seq_batch with shape (B,T,N,S,F), "
-                f"got {tuple(pulse_seq_batch.shape)}"
-            )
-
-        B, T, N, S, F_size = pulse_seq_batch.shape
-
-        if N != self.num_agents:
-            raise ValueError(
-                f"Expected {self.num_agents} agents, got {N}."
-            )
-
-        # Split initial hidden states by agent.
-        if hidden is None:
-            agent_hidden = [None] * N
-        else:
-            h, c = hidden
-            agent_hidden = [
-                (h[:, :, i, :].contiguous(),
-                 c[:, :, i, :].contiguous())
-                for i in range(N)
-            ]
-
-        encoded_agents = []
-        next_hidden = []
-
-        for i, encoder in enumerate(self.agent_encoders):
-
-            centers_i = (
-                observationCenters[:, :, i]
-                if not self.fullObservation
-                else None
-            )
-
-            encoded_i, hidden_i = encoder(
-                pulse_seq_batch[:, :, i],
-                prevActions[:, :, i],
-                centers_i,
-                cpiIndices[:, :, i],
-                agent_hidden[i]
-            )
-
-            encoded_agents.append(encoded_i)
-            next_hidden.append(hidden_i)
-
-        # (B,T,N*lstm_hidden)
-        joint_encoded = torch.cat(
-            encoded_agents,
-            dim=-1
+        # (B, T, N, H) -> (B, T, N*H)
+        joint_features = agent_features.flatten(
+            start_dim=-2
         )
 
-        # (B,T,N)
-        values = self.value(joint_encoded)
-
-        # Reassemble agent hidden states.
-        h = torch.stack(
-            [x[0] for x in next_hidden],
-            dim=2
-        )
-
-        c = torch.stack(
-            [x[1] for x in next_hidden],
-            dim=2
-        )
-
-        return values, (h, c)
+        # (B, T, N)
+        return self.value(joint_features)
 
 
 class MAPPOCoordinator:
@@ -525,14 +386,7 @@ class MAPPOCoordinator:
 
         self.critic = CentralizedMAPPOCritic(
             num_agents=self.num_agents,
-            observationSize=self.observationSize,
-            spectrum_dim=self.spectrum_dim,
-            lstm_hidden=self.lstm_hidden,
-            action_dim=self.action_dim,
-            num_heads=self.num_heads,
-            num_snapshots=self.num_snapshots,
-            fullObservation=self.fullObservation,
-            hidden_dim=hidden_dim
+            lstm_hidden=self.lstm_hidden
         ).to(self.device)
 
         self.critic_optimizer = torch.optim.Adam(
@@ -751,6 +605,42 @@ class MAPPOCoordinator:
 
             return obs, prev, centers, cpi
 
+        def build_joint_features(actor_data):
+            """
+            Assemble synchronized actor features for the centralized critic.
+
+            Returns:
+                features: (1,T,N,H)
+            """
+            agent_features = []
+
+            for i in range(self.num_agents):
+                records = actor_data[i]
+
+                if len(records) == 0:
+                    raise ValueError(
+                        f"Agent {i} has an empty feature sequence."
+                    )
+
+                features = torch.cat(
+                    [r["actor_feature"] for r in records],
+                    dim=1
+                ).to(self.device)
+
+                agent_features.append(features)
+
+            lengths = [
+                features.shape[1]
+                for features in agent_features
+            ]
+
+            if len(set(lengths)) != 1:
+                raise RuntimeError(
+                    f"Agent feature sequences are misaligned: {lengths}"
+                )
+
+            return torch.stack(agent_features, dim=2)
+
         # Validate and prepare transitions
         num_transitions = len(self.transitions)
 
@@ -804,20 +694,8 @@ class MAPPOCoordinator:
 
         with torch.no_grad():
             for transition in self.transitions:
-                obs, prev, centers, cpi = build_joint_sequence(
-                    transition["actor_data"]
-                )
-
-                values, _ = self.critic(
-                    obs,
-                    prev,
-                    centers,
-                    cpi,
-                    hidden=None
-                )
-
-                # Use the final recurrent timestep as the value
-                # estimate for this joint-decision interval.
+                features = build_joint_features(transition["actor_data"])
+                values = self.critic(features)
                 old_values.append(values[0, -1])
 
             old_values = torch.stack(old_values)
@@ -836,16 +714,15 @@ class MAPPOCoordinator:
                     build_joint_sequence(bootstrap_data)
                 )
 
-                bootstrap_values, _ = self.critic(
-                    bootstrap_obs,
-                    bootstrap_prev,
-                    bootstrap_centers,
-                    bootstrap_cpi,
-                    hidden=None
+                bootstrap_features = build_joint_features(
+                    bootstrap_data
+                )
+
+                bootstrap_values = self.critic(
+                    bootstrap_features
                 )
 
                 bootstrap_value = bootstrap_values[0, -1]
-
             else:
                 bootstrap_value = torch.zeros(
                     self.num_agents,
@@ -970,10 +847,10 @@ class MAPPOCoordinator:
                         output = actor(obs, prev, centers, cpi, initial_hidden)
 
                         if self.fullObservation:
-                            tx_mu, tx_log_std, _ = output
+                            tx_mu, tx_log_std, _, _ = output
                             obs_mu = obs_log_std = None
                         else:
-                            (tx_mu, tx_log_std, obs_mu, obs_log_std, _) = output
+                            (tx_mu, tx_log_std, obs_mu, obs_log_std, _, _) = output
 
                         # Each record is one recurrent timestep.
                         # Remove the batch dimension.
@@ -1136,19 +1013,13 @@ class MAPPOCoordinator:
                 for t in ids:
                     transition = self.transitions[t]
 
-                    obs, prev, centers, cpi = build_joint_sequence(
+                    features = build_joint_features(
                         transition["actor_data"]
                     )
 
-                    predicted_values, _ = self.critic(
-                        obs,
-                        prev,
-                        centers,
-                        cpi,
-                        hidden=None
-                    )
+                    predicted_values = self.critic(features)
 
-                    # One value estimate per agent, at the final
+                    # One value estimate per agent at the final
                     # timestep of the recurrent interval.
                     predicted = predicted_values[0, -1]
 
@@ -1476,14 +1347,15 @@ class MAPPOAgent(PPOAgent):
         )
 
         if self.fullObservation:
-            tx_mu, tx_log_std, new_hidden = policy_output
+            tx_mu, tx_log_std, actor_feature, new_hidden = policy_output
             obs_mu = obs_log_std = None
         else:
             (
                 tx_mu,
                 tx_log_std,
                 obs_mu,
-                obs_log_std,
+                obs_log_std, 
+                actor_feature,
                 new_hidden
             ) = policy_output
 
@@ -1610,6 +1482,8 @@ class MAPPOAgent(PPOAgent):
                     tuple(x.detach().cpu() for x in hidden_in)
                     if hidden_in is not None else None
                 ),
+
+                "actor_feature": actor_feature.detach().cpu(),
 
                 # Transmission action and its old log probability.
                 "tx_raw_action": (

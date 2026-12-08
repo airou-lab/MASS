@@ -1571,7 +1571,7 @@ class Environment:
                 target_velocity_mps=10,
                 cpi_start=int(len(agent.allActions)*self.cfg.TRAIN_SPLIT)
             )
-            self.save_plot(self.cfg.EXPERIMENT_NAME + "_range_doppler_" + agent.__class__.__name__ + agentI + ".png")
+            self.save_plot(self.cfg.EXPERIMENT_NAME + "_range_doppler_" + agent.__class__.__name__ + str(agentI) + ".png")
 
         if self.cfg.AUTO_SAVE_LATEST:
             save_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR)
