@@ -659,7 +659,7 @@ class RecurrentSpectrumPPO(nn.Module):
                 device=self.device
             ).view(1, 1, 1)
 
-            policy_output = self.policy(
+            policy_output = self.forward(
                 next_state,
                 prev_action_tensor,
                 observationCentersTensor,
