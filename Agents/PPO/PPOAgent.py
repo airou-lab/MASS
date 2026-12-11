@@ -421,7 +421,6 @@ class PPOAgent(CognitiveAgent):
                 return None
 
             x = torch.cat(values)
-
             return {
                 "mean": x.mean().item(),
                 "std": x.std(unbiased=False).item(),
@@ -430,9 +429,7 @@ class PPOAgent(CognitiveAgent):
             }
 
         print("\n" + "=" * 80)
-        print(
-            f"PPO diagnostics @ {self.action_count:,} actions"
-        )
+        print(f"PPO diagnostics @ {self.action_count:,} actions")
         print("=" * 80)
 
         # TX policy
@@ -508,10 +505,7 @@ class PPOAgent(CognitiveAgent):
                     f"sat>0.95={100*saturation:.2f}%"
                 )
 
-        # ------------------------------------------------
         # Critic
-        # ------------------------------------------------
-
         value = stats("value")
 
         if value:

@@ -10,7 +10,7 @@ NUM_ITERATIONS = 1_000_000
 SEED = 42070
 
 OUTPUT_DIR = "./Data/SimulationData"
-OUTPUT_FILE = "simData_3_4_5_0_1MIterations.npz"
+OUTPUT_FILE = "simData_empty_1MIterations.npz"
 
 # Frequency range represented by the 1024 bins (MHz).
 STARTING_FREQUENCY = 2400.0
@@ -20,9 +20,9 @@ BIN_SIZE = TOTAL_BANDWIDTH / FFT_SIZE
 
 AGENTS = {
     "static": {
-        "fat": 3,
-        "skinny": 4,
-        "pulsed": 5,
+        "fat": 0,
+        "skinny": 0,
+        "pulsed": 0,
         "rectangular": 0
     }
 }

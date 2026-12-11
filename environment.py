@@ -10,7 +10,7 @@ from Agents.Control.StaticAgent import StaticAgent
 from Agents.Control.StaticAgent import StaticType
 from Agents.Control.HASAAAgent import HASAAAgent
 from Agents.PPO.PPOAgent import PPOAgent
-from Agents.PPO.MAPPOAgent import MAPPOAgent, MAPPOCoordinator
+from Agents.PPO.MAPPOAgent2 import MAPPOAgent, MAPPOCoordinator
 from Agents.DDRQN.DDRQNAgent import DDRQNAgent
 from Agents.Control.FixedStartAgent import FixedStartAgent
 from Agents.EvoPPO.EvoPPOAgent2 import AblatedEvoPPOAgent
@@ -750,11 +750,11 @@ class Environment:
 
         for _ in range(self.cfg.AGENTS['mappo']):
             bestConfig = {
-                "lr": 3.62e-4,   # log-uniform
+                "lr": 1.0e-4,   # log-uniform
                 "gamma": 0.9514,                        # uniform
                 "lam": 0.9033,
                 "clip": 0.277,
-                "entropy_coef": 0.04019,
+                "entropy_coef": 0.004019,
                 "batch_size": 64,
                 "bptt_chunk": 16
             }
@@ -763,58 +763,73 @@ class Environment:
             
             
             mappoCoordinator = MAPPOCoordinator(
-                num_agents=self.cfg.MAPPO["agent_count"], 
-                observationSize=self.cfg.OBSERVATION_BIN_SIZE, 
-                spectrum_dim=26,
-                lstm_hidden=64,
-                action_dim = (
-                    2 + self.cfg.OBSERVATION_CENTER_COUNT if self.cfg.LIMIT_OBSERVATION
-                    else 2
-                ),
-                num_heads=3,
-                num_snapshots=self.cfg.ITERATIONS_PER_PULSE,
-                fullObservation=(not self.cfg.LIMIT_OBSERVATION),
+                num_agents=self.cfg.MAPPO["agent_count"],
                 device=self.cfg.DEVICE,
-                lr=bestConfig.get("lr"), 
-                gamma=bestConfig.get("gamma"), 
-                lam=bestConfig.get("lam"), 
-                clip=bestConfig.get("clip"),
-                entropy_coef=bestConfig.get("entropy_coef"), 
-                batch_size=bestConfig.get("batch_size"), 
-                bptt_chunk=bestConfig.get("bptt_chunk"),
-                rollout_length=1024, 
-                epochs=10, 
                 hidden_dim=64,
+                critic_hidden=256,
+                lr=bestConfig.get("lr"),
+                horizon=1024,
+                gamma=bestConfig.get("gamma"),
+                lam=bestConfig.get("lam"),
+                num_epochs=10,
+                batch_size=16,
+                bptt_chunk=32,
+                clip_eps=bestConfig.get("clip"),
+                value_coef=0.5,
                 max_grad_norm=0.5,
                 seed=mappoSeed
+
+                # observationSize=self.cfg.OBSERVATION_BIN_SIZE, 
+                # spectrum_dim=26,
+                # action_dim = (
+                #     2 + self.cfg.OBSERVATION_CENTER_COUNT if self.cfg.LIMIT_OBSERVATION
+                #     else 2
+                # ),
+                # num_heads=3,
+                # num_snapshots=self.cfg.ITERATIONS_PER_PULSE,
+                # fullObservation=(not self.cfg.LIMIT_OBSERVATION),
+                # device=self.cfg.DEVICE,
+                # clip=bestConfig.get("clip"),
+                # entropy_coef=bestConfig.get("entropy_coef"), 
+                # batch_size=bestConfig.get("batch_size"), 
+                # bptt_chunk=bestConfig.get("bptt_chunk"),
+                # rollout_length=1024, 
+                # epochs=10, 
+                # hidden_dim=64,
+                # max_grad_norm=0.5,
+                # seed=mappoSeed
             )
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
             for ppoAgentI in range(self.cfg.MAPPO["agent_count"]):
                 mappoAgent = MAPPOAgent(
-                            currentAction=None, 
-                            fftSize=self.cfg.FFT_SIZE, 
-                            observationSize=self.cfg.OBSERVATION_BIN_SIZE,
-                            cpiLen=self.cfg.CPI_LEN, 
-                            iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
-                            observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
-                            startIndex=startIndex, 
-                            binSize=self.cfg.BIN_SIZE, 
-                            startingFrequency=startingFrequency, 
-                            pulsesPerAction=self.cfg.PULSES_PER_ACTION,
-                            fullObservation=(not self.cfg.LIMIT_OBSERVATION), 
-                            agent_index=ppoAgentI, 
-                            coordinator=mappoCoordinator, 
-                            device=self.cfg.DEVICE,
-                            lr=bestConfig.get("lr"), 
-                            gamma=bestConfig.get("gamma"), 
-                            lam=bestConfig.get("lam"), 
-                            clip_eps=bestConfig.get("clip"),
-                            entropy_coef=bestConfig.get("entropy_coef"), 
-                            batch_size=bestConfig.get("batch_size"), 
-                            bptt_chunk=bestConfig.get("bptt_chunk"),
-                            spectrum_dim=26,
-                            lstm_hidden=64,
-                            seed=mappoSeed + ppoAgentI + 1
+                    currentAction=None, 
+                    fftSize=self.cfg.FFT_SIZE, 
+                    observationSize=self.cfg.OBSERVATION_BIN_SIZE,
+                    cpiLen=self.cfg.CPI_LEN, 
+                    iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE, 
+                    observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
+                    coordinator=mappoCoordinator, 
+                    device=self.cfg.DEVICE,
+                    gamma=bestConfig.get("gamma"),
+                    lam=bestConfig.get("lam"),
+                    clip_eps=bestConfig.get("clip"),
+                    lr=bestConfig.get("lr"),
+                    lr_decay=True,
+                    lr_decay_steps=2000,
+                    lr_min=1e-5,
+                    batch_size=16,
+                    bptt_chunk=32,
+                    num_epochs=10,
+                    entropy_coef=0.02978,
+                    entropy_decay=0.995,
+                    entropy_min=0.002,
+                    horizon=1024,
+                    seed=mappoSeed + ppoAgentI + 1,
+                    startIndex=startIndex,
+                    binSize=self.cfg.BIN_SIZE, 
+                    startingFrequency=startingFrequency, 
+                    pulsesPerAction=self.cfg.PULSES_PER_ACTION,
+                    fullObservation=(not self.cfg.LIMIT_OBSERVATION)
                 )
                 cognitiveAgents.append(mappoAgent)
                 
@@ -963,9 +978,7 @@ class Environment:
         eval_mode,
         segment_type,
         allStates,
-        observationStates,
-        sample_start,
-        global_offset
+        observationStates
     ):
         iterations = len(realData)
 
@@ -1328,9 +1341,7 @@ class Environment:
                 eval_mode=False,
                 segment_type="train",
                 allStates=allStates,
-                observationStates=observationStates,
-                sample_start=0,
-                global_offset=0
+                observationStates=observationStates
             )
 
         # 4. Finish training.
@@ -1352,9 +1363,9 @@ class Environment:
         print("\n" + "=" * 70)
         print("INDIVIDUAL EVALUATION")
         print("=" * 70)
-        total_eval_snapshots = sum(len(dataset["test"]) for dataset in datasets.values())
-        sample_start=total_eval_snapshots-self.cfg.SPECTRUM_SAMPLE_SIZE
-        global_offset = 0
+        # total_eval_snapshots = sum(len(dataset["test"]) for dataset in datasets.values())
+        # sample_start=total_eval_snapshots-self.cfg.SPECTRUM_SAMPLE_SIZE
+        # global_offset = 0
 
         test_set_results = []
 
@@ -1372,13 +1383,11 @@ class Environment:
                 eval_mode=True,
                 segment_type="test",
                 allStates=allStates,
-                observationStates=observationStates,
-                sample_start=sample_start,
-                global_offset=global_offset
+                observationStates=observationStates
             )
 
             individual_results[name] = result
-            global_offset += len(dataset["test"])
+            # global_offset += len(dataset["test"])
 
         # 6. Aggregate results.
         combined_results = self.combine_evaluation_results(individual_results)

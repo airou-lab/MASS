@@ -1,6 +1,6 @@
 # GENERAL EXECUTION SETTINGS
 SIM_MODE = False          # True = synthetic, False = live spectrum
-MULTI_AGENT = False
+MULTI_AGENT = True
 EVAL_MODE = False
 RANDOM_START_INDICES = False
 
@@ -19,7 +19,7 @@ DATA_CHOICE = "245"
 # DATA_CHOICE = "264"
 # DATA_CHOICE = "u264"
 # DATA
-DATA_CHOICES = ["sim_500k", "sim_1M", "245", "u245", "264", "u264"]
+DATA_CHOICES = ["245"]#"sim_500k"]#, "sim_1M", "245", "u245", "264", "u264"]
 
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
@@ -44,7 +44,8 @@ SPECTRUM_FILES = {
     "264": "./Data/spectrum_264ghz.dat",
     "u264": "./Data/union_spectrum_264ghz.dat",
     "sim_500k": "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat",
-    "sim_1M": "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat"
+    "sim_1M": "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat",
+    "empty_1M": "./Data/SimulationData/simData_empty_1MIterations.dat"
 }
 
 STORED_STATE_MAP = {
@@ -53,7 +54,8 @@ STORED_STATE_MAP = {
     "./Data/spectrum_264ghz.dat": "./Data/spectrum_264ghz.npz",
     "./Data/union_spectrum_264ghz.dat": "./Data/union_spectrum_264ghz.npz",
     "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat": "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz",
-    "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat": "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz"
+    "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat": "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz",
+    "./Data/SimulationData/simData_empty_1MIterations.dat": "./Data/SimulationData/simData_empty_1MIterations.npz"
 }
 
 # SPECTRUM / SIGNAL PROCESSING
@@ -72,7 +74,8 @@ STARTING_FREQUENCY_MAP = {
     "./Data/spectrum_264ghz.npz": 2590,
     "./Data/union_spectrum_264ghz.npz": 2590,
     "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz": 2400,
-    "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz": 2400
+    "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz": 2400,
+    "./Data/SimulationData/simData_empty_1MIterations.npz": 2400
 }
 
 HOCAE_WINDOW_SIZE = 32
@@ -93,7 +96,7 @@ AGENTS = {
     "ddrqn": 0,
     "evo_ppo": 0,
     "ablated_evo_ppo": 0,
-    "mappo": 0
+    "mappo": 1
 }
 
 # PPO
