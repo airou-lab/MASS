@@ -83,6 +83,10 @@ class DDRQNAgent(CognitiveAgent):
         self.eval_mode = False
         self.episode_active = False
 
+        self.learning_starts = 1000
+        self.train_frequency = 8
+        self.action_counter = 0
+
     def selectAction(self, eval_mode, obs_only=False):
 
         state_np = np.stack(self.lastPulseStates).astype(np.float32)
@@ -381,7 +385,10 @@ class DDRQNAgent(CognitiveAgent):
                 done
             )
 
-            self.train_step()
+            self.action_counter += 1
+
+            if (self.action_counter >= self.learning_starts and self.action_counter % self.train_frequency == 0):
+                self.train_step()
 
             if done:
                 self.resetHidden()

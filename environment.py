@@ -840,9 +840,12 @@ class Environment:
 
         return cognitiveAgents
 
-    def initializeStaticAgents(self):
-        rng = np.random.default_rng(self.cfg.SEED)
-        self.cfg.SEED += 1
+    def initializeStaticAgents(self, seed=None):
+        if seed is not None:
+            rng = np.random.default_rng(seed)
+        else:
+            rng = np.random.default_rng(self.cfg.SEED)
+            self.cfg.SEED += 1
 
         staticAgents = []
         for staticAgent in range(self.cfg.AGENTS['static']['fat']): # pw .1 - .25K, interval 10K, 150-175 bins wide
@@ -892,13 +895,10 @@ class Environment:
         datasets = {}
 
         train_split = self.cfg.TRAIN_SPLIT
-        # eval_split = self.cfg.EVAL_SPLIT
-
+        eval_split = self.cfg.EVAL_SPLIT
         validation_split = self.cfg.VALIDATION_SPLIT
-        test_split = self.cfg.TEST_SPLIT
 
-        # if not np.isclose(train_split + eval_split, 1.0):#validation_split + test_split, 1.0):
-        #     raise ValueError("TRAIN_SPLIT + EVAL_SPLIT must equal 1.")
+        self.totalTrainSnapshots = 0
 
         for choice in self.cfg.DATA_CHOICES:
             recording = self.load_recording(choice)
@@ -907,30 +907,26 @@ class Environment:
             n = len(states)
 
             train_end = int(n * train_split)
-            # eval_end = train_end + int(n * eval_split)
-            # validation_end = train_end + int(n * validation_split)
+            self.totalTrainSnapshots += train_end
+            eval_end = train_end + int(n * eval_split)
+            validation_end = min(eval_end + int(n * validation_split), n)
 
             train = states[:train_end]
-            eval = states[train_end:]
-            # validation = states[train_end:validation_end]
-            # test = states[validation_end:]
-
-            # if min(len(train), len(validation), len(test)) == 0:
-            #     raise ValueError(f"Recording {choice} is too short for the requested split.")
+            eval = states[train_end:eval_end]
+            validation = states[eval_end:validation_end]
 
             datasets[choice] = {
                 "name": choice,
                 "startingFrequency": recording["startingFrequency"],
                 "train": train,
-                # "validation": validation,
-                # "test": test,
+                "validation": validation,
                 "test": eval,
             }
 
             print(
                 f"\n{choice}: {n:,} total snapshots"
                 f"\n  Training:   {len(train):,}"
-                # f"\n  Validation: {len(validation):,}"
+                f"\n  Validation: {len(validation):,}"
                 f"\n  Test:       {len(eval):,}"
             )
 
@@ -968,6 +964,234 @@ class Environment:
                 agent.setTrainMode()
 
             agent.beginEpisode()
+
+    def run_agent_validation(self, datasets, pending_agents):
+        if not pending_agents:
+            return
+
+        original_multi_agent = self.cfg.MULTI_AGENT
+        original_eval_mode = self.cfg.EVAL_MODE
+
+        history_lengths = self._save_validation_history_lengths(pending_agents)
+
+        try:
+            self.cfg.MULTI_AGENT = False
+            self.cfg.EVAL_MODE = True
+
+            # Start validation for each pending population.
+            for agent in pending_agents:
+                agent.beginValidation()
+
+            active_agents = list(pending_agents)
+            validation_round = 0
+
+            # Each round evaluates one individual from every active agent.
+            while active_agents:
+                validation_round += 1
+
+                print("\n" + "-" * 70)
+                print(f"VALIDATION ROUND {validation_round}")
+                print("-" * 70)
+
+                # Evaluate the current individual on every validation recording.
+                for recording_idx, (name, dataset) in enumerate(datasets.items()):
+                    validation_data = dataset["validation"]
+
+                    if len(validation_data) == 0:
+                        raise ValueError(f"Empty validation dataset for recording {name}.")
+
+                    self._run_validation_recording(
+                        realData=validation_data,
+                        recordingName=name,
+                        startingFrequency=dataset["startingFrequency"],
+                        agents=active_agents,
+                        staticSeed=42069 + recording_idx,
+                    )
+
+                # All recordings have now been evaluated for this round.
+                # Finalize each agent's current individual independently.
+                finished_agents = []
+
+                for agent in active_agents:
+                    population_finished = agent.finishValidationIndividual()
+
+                    if population_finished:
+                        print(f"\nAgent {agent.get_name()} completed its population.")
+                        fitnesses = agent.endValidation()
+                        print("Validation fitness:", fitnesses)
+                        finished_agents.append(agent)
+
+                # Remove agents that have completed their populations.
+                active_agents = [agent for agent in active_agents if agent not in finished_agents]
+
+        finally:
+            # Remove temporary validation entries from persistent histories.
+            self._restore_validation_history_lengths(pending_agents, history_lengths)
+
+            self.cfg.MULTI_AGENT = original_multi_agent
+            self.cfg.EVAL_MODE = original_eval_mode
+
+    def _run_validation_recording(
+        self,
+        realData,
+        recordingName,
+        startingFrequency,
+        agents,
+        staticSeed,
+    ):
+        iterations = len(realData)
+
+        if iterations == 0:
+            raise ValueError(f"Empty validation dataset: {recordingName}")
+
+        print(
+            f"\nValidating {recordingName} "
+            f"({iterations:,} snapshots) "
+            f"| Agents: {len(agents)}"
+        )
+
+        # Each recording starts from the same static environment for every
+        # validation round. This prevents the GA from selecting individuals
+        # based on different randomly generated interference.
+        staticAgents = self.initializeStaticAgents(seed=staticSeed)
+
+        staticDataPresent = (
+            len(staticAgents) > 0 or not self.cfg.SIM_MODE
+        )
+
+        # Configure each agent for this recording.
+        self._configure_recording_frequency(
+            agents,
+            startingFrequency
+        )
+
+        for agent in agents:
+            agent.beginEpisode()
+
+        binOwnership = np.zeros(
+            self.cfg.FFT_SIZE,
+            dtype=np.int8
+        )
+
+        for i in range(iterations):
+
+            if i % 100_000 == 0:
+                print(
+                    f"{recordingName}: "
+                    f"{int(i / 1000)} K validation iterations completed."
+                )
+
+            # Generate actions for each active agent.
+            for agent in agents:
+                if len(agent.lastPulseStates) != agent.iterationsPerPulse:
+                    continue
+
+                if i % agent.iterationsPerAction == agent.startIndex:
+                    agent.selectAction(eval_mode=True, obs_only=False)
+                    agent.storeAction(agent.curActionAsCenterFreqBW())
+
+                elif (
+                    i % agent.iterationsPerPulse == agent.startIndex
+                    and agent.currentAction is not None
+                ):
+                    agent.selectAction(eval_mode=True, obs_only=True)
+                    agent.storeAction(agent.curActionAsCenterFreqBW())
+
+                elif (
+                    i % agent.iterationsPerPulse
+                    == (
+                        agent.startIndex + 1
+                    ) % agent.iterationsPerPulse
+                ):
+                    agent.isTransmitting = False
+
+            # Construct the static environment.
+            currentState = self.initState()
+
+            for staticAgent in staticAgents:
+                staticAgent.iterateCurrentAction()
+
+                currentState = self.updateStateInterval(
+                    currentState,
+                    staticAgent.currentAction
+                )
+
+            # Insert recorded spectrum activity.
+            if not self.cfg.SIM_MODE:
+                currentState = currentState | realData[i]
+
+            staticState = currentState.copy()
+
+            # MULTI_AGENT=False means no cognitive agent transmissions are
+            # inserted into the environment or another agent's observation.
+            # Each agent is evaluated against the same static/recorded activity.
+
+            # Update ownership and calculate rewards for all active agents.
+            self.updateBinOwnership(
+                binOwnership=binOwnership,
+                staticState=staticState,
+                cognitiveAgents=agents,
+                staticDataPresent=staticDataPresent
+            )
+
+            Rewards.computeRewardsForAgents(
+                cognitiveAgents=agents,
+                binOwnership=binOwnership,
+                config=self.cfg,
+                staticDataPresent=staticDataPresent
+            )
+
+            # Give each agent its next observation.
+            # Since MULTI_AGENT=False, every agent receives only the static
+            # and recorded spectrum state.
+            for agent in agents:
+                observation_state = staticState.copy()
+
+                if (
+                    self.cfg.LIMIT_OBSERVATION
+                    and not isinstance(agent, HASAAAgent)
+                ):
+                    snapshot_idx = (
+                        i - agent.startIndex
+                    ) % self.cfg.ITERATIONS_PER_PULSE
+
+                    offset_idx = min(
+                        snapshot_idx * agent.observationCenterCount
+                        // self.cfg.ITERATIONS_PER_PULSE,
+                        agent.observationCenterCount - 1
+                    )
+
+                    observation = self.get_observation_window(
+                        observation_state,
+                        agent,
+                        offset_idx
+                    )
+
+                    agent.lastPulseStates.append(observation)
+
+                else:
+                    agent.lastPulseStates.append(observation_state)
+
+        # Finish the recording episode for each agent.
+        for agent in agents:
+            agent.endEpisode()
+
+    def _save_validation_history_lengths(self, agents):
+        histories = {}
+        for agent in agents:
+            histories[id(agent)] = {
+                "allActions": len(agent.allActions),
+                "allRewards": len(agent.allRewards),
+                "collisions": len(agent.collisions),
+            }
+        return histories
+
+    def _restore_validation_history_lengths(self, agents, histories):
+        for agent in agents:
+            saved = histories[id(agent)]
+            del agent.allActions[saved["allActions"]:]
+            del agent.allRewards[saved["allRewards"]:]
+            del agent.collisions[saved["collisions"]:]
 
     def run_recording_segment(
         self,
@@ -1161,15 +1385,8 @@ class Environment:
     def combine_evaluation_results(self, individual_results):
         names = list(individual_results.keys())
 
-        occupied = [
-            individual_results[name]["occupiedBandwidth"]
-            for name in names
-        ]
-
-        deadspace = [
-            individual_results[name]["deadspace"]
-            for name in names
-        ]
+        occupied = [individual_results[name]["occupiedBandwidth"] for name in names]
+        deadspace = [individual_results[name]["deadspace"] for name in names]
 
         # Equal importance for each recording.
         macro_occupied = np.mean([np.mean(x) for x in occupied])
@@ -1344,6 +1561,18 @@ class Environment:
                 observationStates=observationStates
             )
 
+           # Check for populations requiring validation.
+            pending_agents = [
+                agent for agent in cognitiveAgents if agent.has_pending_validation()
+            ]
+
+            if pending_agents:
+                print("\n" + "=" * 70)
+                print("EvoPPO POPULATION VALIDATION")
+                print("=" * 70)
+
+                self.run_agent_validation(datasets=datasets, pending_agents=pending_agents)
+
         # 4. Finish training.
         print("\n" + "=" * 70)
         print("TRAINING COMPLETE")
@@ -1363,9 +1592,6 @@ class Environment:
         print("\n" + "=" * 70)
         print("INDIVIDUAL EVALUATION")
         print("=" * 70)
-        # total_eval_snapshots = sum(len(dataset["test"]) for dataset in datasets.values())
-        # sample_start=total_eval_snapshots-self.cfg.SPECTRUM_SAMPLE_SIZE
-        # global_offset = 0
 
         test_set_results = []
 
@@ -1387,7 +1613,6 @@ class Environment:
             )
 
             individual_results[name] = result
-            # global_offset += len(dataset["test"])
 
         # 6. Aggregate results.
         combined_results = self.combine_evaluation_results(individual_results)
@@ -1952,15 +2177,13 @@ class Environment:
         if generatePlots:
             fig, ax = plt.subplots(figsize=(12, 8))
         block = int(self.cfg.CPI_LEN / self.cfg.PULSES_PER_ACTION)
-        trainLength = None
+        trainLength = self.totalTrainSnapshots // self.cfg.ITERATIONS_PER_PULSE
 
         for agent, agent_type, class_index in self.enumerate_agents_by_class(cognitiveAgents):
             allRewards = np.array(agent.allRewards)
             x, mean, std = self.mean_std_every_n(allRewards, block)
             label = f"{agent_type} {class_index}"
             if generatePlots:
-                if trainLength is None:
-                    trainLength = int(len(allRewards) * self.cfg.TRAIN_SPLIT)
                 ax.plot(x, mean, label=label)
                 ax.fill_between(x, mean - std, mean + std, alpha=0.25)
 

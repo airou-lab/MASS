@@ -28,6 +28,7 @@ class CognitiveAgent(Agent, ABC):
         self.fullObservation = fullObservation
         self.binSize = binSize # MHz
         self.startingFrequency = startingFrequency # MHz
+        self.population_size = 1
         
     @abstractmethod
     def selectAction(self, eval_mode, obs_only):
@@ -181,3 +182,11 @@ class CognitiveAgent(Agent, ABC):
     @abstractmethod
     def endEpisode(self):
         pass
+
+    def has_pending_validation(self):
+        """
+        Whether this agent requires validation after the current
+        training segment.
+        Most agents do not require a separate validation phase.
+        """
+        return False

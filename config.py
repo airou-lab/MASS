@@ -19,16 +19,15 @@ DATA_CHOICE = "245"
 # DATA_CHOICE = "264"
 # DATA_CHOICE = "u264"
 # DATA
-DATA_CHOICES = ["245"]#"sim_500k"]#, "sim_1M", "245", "u245", "264", "u264"]
+DATA_CHOICES = ["sim_500k", "sim_1M", "245", "u245", "264", "u264"]
 
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
-TRAIN_SPLIT = 0.80
-VALIDATION_SPLIT = 0.15
-TEST_SPLIT = 0.15
-EVAL_SPLIT = 0.2
+TRAIN_SPLIT = 0.70
+VALIDATION_SPLIT = 0.05
+EVAL_SPLIT = 0.25
 
-TRAIN_BLOCK_SIZE = 204_800
+TRAIN_BLOCK_SIZE = 205_000
 SHUFFLE_TRAIN_BLOCKS = True
 
 # Set this to True only if the policy's frequency/action representation
@@ -96,7 +95,7 @@ AGENTS = {
     "ddrqn": 0,
     "evo_ppo": 0,
     "ablated_evo_ppo": 0,
-    "mappo": 1
+    "mappo": 0
 }
 
 # PPO

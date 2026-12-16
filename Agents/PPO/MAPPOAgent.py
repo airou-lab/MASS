@@ -454,55 +454,43 @@ class MAPPOCoordinator:
         if idx in self.pending_actions:
             raise RuntimeError(f"Agent {idx} submitted more than once for a joint decision.")
 
-        # Copy the list so subsequent collection cannot mutate this interval.
         self.pending_actions[idx] = list(agent._pending)
 
         if len(self.pending_actions) < self.num_agents:
             return
 
-        if len(self.pending_actions) != self.num_agents:
-            raise RuntimeError("Invalid joint-decision synchronization state.")
-
-        # Every agent must have contributed the same number of recurrent steps.
         lengths = [
             len(self.pending_actions[i])
             for i in range(self.num_agents)
         ]
 
         if len(set(lengths)) != 1:
-            raise RuntimeError(
-                "Agents have different numbers of pulse records in this "
-                f"decision interval: {lengths}. The recurrent sequences "
-                "cannot be aligned."
-            )
+            raise RuntimeError(f"Agents have different numbers of pulse records: {lengths}")
 
-        if self.previous_pending is not None:
-            self.transitions.append({
-                "actor_data": self.previous_pending,
-                "rewards": torch.tensor(
-                    self.interval_rewards.copy(),
-                    dtype=torch.float32
-                ),
-                "done": torch.zeros(
-                    self.num_agents,
-                    dtype=torch.float32
-                )
-            })
-
-            self.interval_rewards.fill(0.0)
-
-            if len(self.transitions) >= self.rollout_length:
-                self.update()
-
-        # These records correspond to the interval whose reward will
-        # accumulate until the next joint decision.
-        self.previous_pending = {
+        # All agents have submitted their completed interval.
+        actor_data = {
             i: list(self.pending_actions[i])
             for i in range(self.num_agents)
         }
 
+        # Store the reward with the actor data that generated it.
+        self.transitions.append({
+            "actor_data": actor_data,
+            "rewards": torch.tensor(
+                self.interval_rewards.copy(),
+                dtype=torch.float32
+            ),
+            "done": torch.zeros(
+                self.num_agents,
+                dtype=torch.float32
+            )
+        })
+
+        self.interval_rewards.fill(0.0)
         self.pending_actions.clear()
 
+        if len(self.transitions) >= self.rollout_length:
+            self.update()
 
     def add_reward(self, agent_index, reward):
         self.interval_rewards[agent_index] += float(reward)

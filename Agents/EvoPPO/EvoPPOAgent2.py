@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-#import torch.nn.functional as F
 import numpy as np
 import copy
 from Agents.CognitiveAgent import CognitiveAgent
@@ -306,7 +305,7 @@ class RecurrentSpectrumPPO(nn.Module):
         return tx_mu, tx_log_std, value, hidden
     
     def selectAction(self, lastPulseStates, currentAction, currentObservationCenters=None, observationCenterPerSnapshot=None, cpiIndex=None, eval_mode=False, obs_only=False):
-        eval_mode = self.eval_mode
+        eval_mode = (self.eval_mode or eval_mode)
         state_seq_np = np.stack(lastPulseStates)
         num_snapshots = len(state_seq_np)
 
@@ -419,10 +418,7 @@ class RecurrentSpectrumPPO(nn.Module):
                 obs_action = torch.tanh(obs_raw_action)
                 offsets = obs_action[0]
 
-                newObservationCenters = [
-                    o.item()
-                    for o in offsets
-                ]
+                newObservationCenters = [o.item() for o in offsets]
             else:
                 obs_raw_action = None
                 obs_action = None
@@ -451,16 +447,8 @@ class RecurrentSpectrumPPO(nn.Module):
                     if tx_raw_action is not None
                     else None
                 ),
-                obs_mu=(
-                    obs_mu
-                    if not self.fullObservation
-                    else None
-                ),
-                obs_log_std=(
-                    obs_log_std
-                    if not self.fullObservation
-                    else None
-                ),
+                obs_mu=(obs_mu if not self.fullObservation else None),
+                obs_log_std=(obs_log_std if not self.fullObservation else None),
                 obs_action=obs_action,
                 value=value,
             )
@@ -474,53 +462,27 @@ class RecurrentSpectrumPPO(nn.Module):
             if not self.eval_mode:
                 # Observation log probability
                 if not self.fullObservation:
-                    obs_log_prob = obs_dist.log_prob(
-                        obs_raw_action
-                    ).sum(dim=-1)
+                    obs_log_prob = obs_dist.log_prob(obs_raw_action).sum(dim=-1)
 
                     obs_log_prob -= torch.log(
-                        1.0
-                        - obs_action.pow(2)
-                        + 1e-6
+                        1.0 - obs_action.pow(2) + 1e-6
                     ).sum(dim=-1)
 
-                    self.obs_log_probs.append(
-                        obs_log_prob.detach()
-                    )
+                    self.obs_log_probs.append(obs_log_prob.detach())
                 else:
                     # No observation policy exists.
                     # Keep rollout alignment.
-                    self.obs_log_probs.append(
-                        torch.zeros(
-                            1,
-                            dtype=torch.float32,
-                            device=self.device
-                        )
-                    )
+                    self.obs_log_probs.append(torch.zeros(1, dtype=torch.float32, device=self.device))
 
                 # TX log probability
                 if not obs_only:
-                    tx_log_prob = tx_dist.log_prob(
-                        tx_raw_action
-                    ).sum(dim=-1)
+                    tx_log_prob = tx_dist.log_prob(tx_raw_action).sum(dim=-1)
                     tx_action = torch.tanh(tx_raw_action)
-                    tx_log_prob -= torch.log(
-                        1.0
-                        - tx_action.pow(2)
-                        + 1e-6
-                    ).sum(dim=-1)
-                    self.tx_log_probs.append(
-                        tx_log_prob.detach()
-                    )
+                    tx_log_prob -= torch.log(1.0 - tx_action.pow(2) + 1e-6).sum(dim=-1)
+                    self.tx_log_probs.append(tx_log_prob.detach())
                 else:
                     # Maintain alignment with pulses.
-                    self.tx_log_probs.append(
-                        torch.zeros(
-                            1,
-                            dtype=torch.float32,
-                            device=self.device
-                        )
-                    )
+                    self.tx_log_probs.append(torch.zeros(1, dtype=torch.float32, device=self.device))
 
                 # Common rollout data
                 self.states.append(state_tensor.squeeze(0))
@@ -530,22 +492,12 @@ class RecurrentSpectrumPPO(nn.Module):
                     stored_action = tx_raw_action
                 else:
                     # Dummy TX action so rollout shape stays fixed.
-                    stored_action = torch.zeros(
-                        (1, 2),
-                        dtype=torch.float32,
-                        device=self.device
-                    )
+                    stored_action = torch.zeros((1, 2), dtype=torch.float32, device=self.device)
 
                 # Local-observation mode additionally stores
                 # the observation action.
                 if not self.fullObservation:
-                    stored_action = torch.cat(
-                        [
-                            stored_action,
-                            obs_raw_action
-                        ],
-                        dim=-1
-                    )
+                    stored_action = torch.cat([stored_action, obs_raw_action], dim=-1)
 
                 self.raw_actions.append(stored_action.detach())
                 self.values.append(value.detach())
@@ -570,10 +522,7 @@ class RecurrentSpectrumPPO(nn.Module):
         states = torch.cat(self.states, dim=0).to(device)
         actions = torch.cat(self.raw_actions, dim=0).to(device)
         values = torch.cat(self.values, dim=0).squeeze(-1).to(device)
-        prevActions = torch.cat(
-            self.prevActions,
-            dim=0
-        ).squeeze(1).to(device)
+        prevActions = torch.cat(self.prevActions, dim=0).squeeze(1).to(device)
 
         # Observation centers only exist in local mode.
         if not self.fullObservation:
@@ -1022,11 +971,8 @@ class RecurrentSpectrumPPO(nn.Module):
 
                 # Backpropagation
                 self.optimizer.zero_grad()
-
                 loss.backward()
-
                 grad_norm = torch.nn.utils.clip_grad_norm_(self.parameters(), 0.5)
-
                 self._record_update_diag("grad_norm", grad_norm)
 
                 self.optimizer.step()
@@ -1069,14 +1015,8 @@ class RecurrentSpectrumPPO(nn.Module):
             stored_hidden = self.hiddens[rollout_index]
 
             if stored_hidden is None:
-                h = torch.zeros(
-                    num_layers, 1, hidden_size,
-                    device=device
-                )
-                c = torch.zeros(
-                    num_layers, 1, hidden_size,
-                    device=device
-                )
+                h = torch.zeros(num_layers, 1, hidden_size, device=device)
+                c = torch.zeros(num_layers, 1, hidden_size, device=device)
             else:
                 h, c = stored_hidden
                 h = h.detach().to(device)
@@ -1127,9 +1067,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
     def beginEpisode(self):
         if self.episode_active:
-            raise RuntimeError(
-                "Cannot begin a new MFOS episode before ending the previous one."
-            )
+            raise RuntimeError("Cannot begin a new Evo-PPO episode before ending the previous one.")
         self.reset_recurrent_state()
         self.clear_rollout()
         self.episode_active = True
@@ -1234,9 +1172,7 @@ class RecurrentSpectrumPPO(nn.Module):
             }
 
         print("\n" + "=" * 80)
-        print(
-            f"MFOS diagnostics @ {self.action_count:,} actions"
-        )
+        print(f"Evo-PPO diagnostics @ {self.action_count:,} actions")
         print("=" * 80)
 
         # TX policy
@@ -1375,9 +1311,7 @@ class RecurrentSpectrumPPO(nn.Module):
             if torch.is_tensor(value):
                 tensors.append(value.reshape(-1))
             else:
-                tensors.append(
-                    torch.tensor([value], dtype=torch.float32)
-                )
+                tensors.append(torch.tensor([value], dtype=torch.float32))
 
         x = torch.cat(tensors)
 
@@ -1391,9 +1325,7 @@ class RecurrentSpectrumPPO(nn.Module):
     
     def _flush_update_diagnostics(self):
         print("\n" + "=" * 90)
-        print(
-            f"MFOS diagnostics @ {self.action_count:,} actions"
-        )
+        print(f"Evo-PPO diagnostics @ {self.action_count:,} actions")
         print("=" * 90)
 
         def line(label, name, fmt=".5f"):
@@ -1465,8 +1397,7 @@ class RecurrentSpectrumPPO(nn.Module):
             self._update_diag[key].clear()
 
         while self.next_log_action <= self.action_count:
-            self.next_log_action += self.log_every
-    
+            self.next_log_action += self.log_every 
 
 class EvoPPOIndividual:
     def __init__(self, genome):
@@ -1479,6 +1410,14 @@ class EvoPPOIndividual:
 
     def record_reward(self, reward):
         self.reward_history.append(reward)
+    
+    def calculate_fitness(self):
+        if not self.reward_history:
+            self.fitness = -np.inf
+        else:
+            self.fitness = float(np.mean(self.reward_history))
+
+        return self.fitness
     
 class EvoPPOAgent(CognitiveAgent):
     def __init__(
@@ -1518,9 +1457,6 @@ class EvoPPOAgent(CognitiveAgent):
         self.fresh_fraction = fresh_fraction
 
         self.np_rng = np.random.default_rng(seed)
-        # target_rollout_len = max(int(32 / self.pulsesPerAction), 1)
-        # rollout_len = max(bptt_chunk, int(np.ceil(target_rollout_len / bptt_chunk)) * bptt_chunk)
-
         action_dim = 2 if fullObservation else 2 + observationCenterCount
 
         self.population = []
@@ -1572,18 +1508,11 @@ class EvoPPOAgent(CognitiveAgent):
             for _ in range(population_size-1):
                 mutated = copy.deepcopy(base_genome)
                 self._mutate_genome(mutated)
-                individual = EvoPPOIndividual(
-                    mutated
-                )
+                individual = EvoPPOIndividual(mutated)
                 self.population.append(individual)
         
         # All individuals in the initial generation start from identical weights.
         self.generation_start_state = self._snapshot_policy()
-
-        # Track only the best trained individual from the current generation.
-        self.generation_best_fitness = -np.inf
-        self.generation_best_genome = None
-        self.generation_best_weights = None
 
         # Preserve the best individual from the most recently completed
         # generation for evaluation. This is not an all-time best.
@@ -1591,8 +1520,9 @@ class EvoPPOAgent(CognitiveAgent):
         self.latest_generation_best_weights = None
         self._pre_eval_state = None
         self.eval_mode = False
-        self.fitness = np.zeros(population_size, dtype=np.float32)
         self.current_index = 0
+        self.validation_mode = False
+        self.validation_index = None
 
     def _snapshot_policy(self):
         """Return an independent copy of the current policy weights."""
@@ -1601,6 +1531,31 @@ class EvoPPOAgent(CognitiveAgent):
             for key, value in self.policy.state_dict().items()
         }
 
+    def has_pending_validation(self):
+        return self.is_generation_complete() and not self.validation_mode
+
+    def _load_validation_individual(self, index):
+        """
+        Load an individual's trained policy weights and genome
+        for frozen validation.
+        """
+        individual = self.population[index]
+
+        if individual.policy_state_dict is None:
+            raise RuntimeError(f"Individual {index} has no trained policy weights.")
+
+        self._restore_policy(
+            state_dict=individual.policy_state_dict,
+            genome=individual.genome
+        )
+
+        self.policy.setEvalMode()
+
+        # Clear any residual reward accumulation.
+        self.pulseRewards.clear()
+        self.actionRewards.clear()
+
+        print(f"Validating individual {index + 1}/{self.population_size}")
 
     def _restore_policy(self, state_dict, genome=None):
         """
@@ -1644,6 +1599,9 @@ class EvoPPOAgent(CognitiveAgent):
             
     # Get current genome
     def current_individual(self):
+        if self.validation_mode:
+            return self.population[self.validation_index]
+
         return self.population[self.current_index]
     
     def selectAction(self, eval_mode, obs_only=False):
@@ -1655,7 +1613,7 @@ class EvoPPOAgent(CognitiveAgent):
             currentObservationCenters=self.currentObservationCenters,
             observationCenterPerSnapshot=observation_centers,
             cpiIndex=self.cpiIndex,
-            eval_mode=self.eval_mode,
+            eval_mode=(self.eval_mode or self.validation_mode or self.is_generation_complete()),
             obs_only=obs_only
         )
         
@@ -1664,8 +1622,80 @@ class EvoPPOAgent(CognitiveAgent):
             self.currentAction = self.continuous_action_to_interval(center=center_val, bandwidth=bw_val, bandwidthMax=self.observationSize)
 
     def record_reward(self, reward, done=False):
-        self.current_individual().record_reward(reward)
         self.policy.record_reward(reward, done=done)
+
+    def beginValidation(self):
+        """
+        Begin validation of the completed population.
+        """
+        if not self.is_generation_complete():
+            raise RuntimeError("Cannot validate before all individuals finish training.")
+
+        if self.validation_mode:
+            raise RuntimeError("Validation is already in progress.")
+
+        self.validation_mode = True
+        self.validation_index = 0
+
+        # Clear previous fitness information.
+        for individual in self.population:
+            individual.fitness = 0.0
+            individual.reward_history.clear()
+
+        self._load_validation_individual(self.validation_index)
+
+    def endValidation(self):
+        """
+        Complete population validation and evolve to the next generation.
+        """
+        if not self.validation_mode:
+            raise RuntimeError("Validation is not currently active.")
+        if self.validation_index != self.population_size:
+            raise RuntimeError("Cannot evolve before every individual has been validated.")
+
+        fitnesses = [individual.fitness for individual in self.population]
+        self.validation_mode = False
+        self.validation_index = None
+
+        self.evolve()
+
+        return fitnesses
+
+    def finishValidationIndividual(self):
+        """
+        Finalize the current individual's validation fitness
+        and load the next individual.
+
+        Returns True when the entire population has been validated.
+        """
+        if not self.validation_mode:
+            raise RuntimeError("Cannot finish validation when validation is inactive.")
+
+        individual = self.current_individual()
+        fitness = individual.calculate_fitness()
+
+        print(f"Individual {self.validation_index + 1}/{self.population_size} | Fitness: {fitness:.6f}")
+
+        self.validation_index += 1
+
+        if self.validation_index >= self.population_size:
+            return True
+
+        self._load_validation_individual(self.validation_index)
+
+        return False
+
+    def storeReward(self, reward):
+        if self.validation_mode:
+            self.pulseRewards.append(reward)
+            if len(self.pulseRewards) == self.iterationsPerPulse:
+                self.actionRewards.append(sum(self.pulseRewards))
+                self.pulseRewards = []
+                if len(self.actionRewards) == self.pulsesPerAction:
+                    self.current_individual().record_reward(sum(self.actionRewards) / self.pulsesPerAction)
+                    self.actionRewards = []
+        else:
+            super().storeReward(reward)
 
     def update(self):
         observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
@@ -1675,58 +1705,34 @@ class EvoPPOAgent(CognitiveAgent):
                            self.cpiIndex)
 
     def finish_individual(self):
+        if self.is_generation_complete():
+            return
         individual = self.current_individual()
 
-        rewards = np.asarray(
-            individual.reward_history,
-            dtype=np.float32
-        )
-
-        ave_reward = rewards.mean() if len(rewards) else -np.inf
-
-        print("Average Reward for individual:", ave_reward)
-
-        if len(rewards) < 25:
-            fitness = 0.0
-        else:
-            if len(rewards) > 50:
-                rewards = np.convolve(
-                    rewards,
-                    np.ones(50) / 50,
-                    mode="valid"
-                )
-
-            window = max(len(rewards) // 4, 1)
-
-            early = rewards[:window].mean()
-            late = rewards[-window:].mean()
-
-            fitness = (late - early) + 0.2 * late
-
-        self.fitness[self.current_index] = fitness
-        individual.fitness = fitness
-
-        # Preserve the trained weights only if this is the best
-        # individual evaluated so far in the current generation.
-        if fitness > self.generation_best_fitness:
-            self.generation_best_fitness = fitness
-            self.generation_best_genome = copy.deepcopy(individual.genome)
-            self.generation_best_weights = self._snapshot_policy()
-
-        print("Individual fitness:", fitness)
-        print("Generation best fitness:", self.generation_best_fitness)
-
-        individual.reward_history = []
+        individual.policy_state_dict = self._snapshot_policy()
 
         self.current_index += 1
 
-        # Restore the common generation-start weights before training
-        # the next individual under its own genome.
-        if self.current_index < self.population_size:
-            self._restore_policy(
-                state_dict=self.generation_start_state,
-                genome=self.current_individual().genome
+        print(f"[EVO-PPO] Finished individual {self.current_index}/{self.population_size}")
+
+        if self.is_generation_complete():
+            # All individuals are trained.
+            # Keep the final individual's policy active, but freeze it.
+            self.policy.setEvalMode()
+
+            print(
+                "[EVO-PPO] Population training complete. "
+                "Policy frozen pending validation and evolution."
             )
+            return
+
+        # Otherwise, initialize the next individual from common
+        # generation-start weights and its own genome.
+        self._restore_policy(
+            state_dict=self.generation_start_state,
+            genome=self.current_individual().genome
+        )
+        self.policy.setTrainMode()
 
     def storeAndUpdate(self, done=False):
         if self.eval_mode:
@@ -1740,17 +1746,12 @@ class EvoPPOAgent(CognitiveAgent):
             return
         
         self.record_reward(reward=self.allRewards[-1], done=done)
-        self.update()
+        if not self.is_generation_complete():
+            self.update()
 
         actionCount = len(self.allActions)
         if actionCount > 0 and actionCount % (self.cpiLen * 8) == 0:
             self.finish_individual()
-
-            if self.is_generation_complete():
-                best = np.argmax(self.fitness)
-                print("Best genome:", self.population[best].genome)
-                print(f"Evolving MFOS Agent population...")
-                self.evolve()
     
     def setEvalMode(self):
         if self.latest_generation_best_weights is None:
@@ -1796,7 +1797,7 @@ class EvoPPOAgent(CognitiveAgent):
         Start a new environment episode/recording segment.
         The current individual and its learned weights are preserved.
         """
-        if self.eval_mode:
+        if self.eval_mode or self.validation_mode:
             self.policy.setEvalMode()
         else:
             self.policy.setTrainMode()
@@ -1823,104 +1824,80 @@ class EvoPPOAgent(CognitiveAgent):
         }
 
     def evolve(self):
-        if self.generation_best_weights is None:
-            raise RuntimeError(
-                "Cannot evolve: no valid generation-best policy was saved."
-            )
+        if not self.is_generation_complete():
+            raise RuntimeError("Cannot evolve before all individuals finish training.")
+        if self.validation_mode:
+            raise RuntimeError("Cannot evolve while population validation is active.")
 
-        print("Best genome:", self.generation_best_genome)
-        print("Best fitness:", self.generation_best_fitness)
+        # Rank individuals by validation fitness.
+        sorted_idx = np.argsort([individual.fitness for individual in self.population])
 
-        # Preserve the best candidate from the generation that just ended.
-        # This is also what setEvalMode() will use.
-        self.latest_generation_best_genome = copy.deepcopy(
-            self.generation_best_genome
-        )
-        self.latest_generation_best_weights = self._snapshot_state_dict(
-            self.generation_best_weights
-        )
+        best_idx = sorted_idx[-1]
+        best_individual = self.population[best_idx]
 
-        # The best candidate's weights become the common starting point
-        # for every individual in the next generation.
-        next_generation_start_state = self._snapshot_state_dict(
-            self.generation_best_weights
-        )
+        if best_individual.policy_state_dict is None:
+            raise RuntimeError("Best individual has no saved policy weights.")
 
-        elite_count = max(
-            1,
-            int(self.population_size * self.elite_fraction)
-        )
+        print("Best genome:", best_individual.genome)
+        print("Best fitness:", best_individual.fitness)
 
-        fresh_count = int(
-            self.population_size * self.fresh_fraction
-        )
+        # Preserve validation-best individual.
+        self.latest_generation_best_genome = copy.deepcopy(best_individual.genome)
+        self.latest_generation_best_weights = self._snapshot_state_dict(best_individual.policy_state_dict)
+        next_generation_start_state = self._snapshot_state_dict(best_individual.policy_state_dict)
 
-        fresh_count = min(
-            fresh_count,
-            self.population_size - elite_count
-        )
+        elite_count = max(1, int(self.population_size * self.elite_fraction))
+        fresh_count = int(self.population_size * self.fresh_fraction)
 
-        sorted_idx = np.argsort(self.fitness)
+        fresh_count = min(fresh_count, self.population_size - elite_count)
+
         elite_indices = sorted_idx[-elite_count:]
 
-        elites = [
-            copy.deepcopy(self.population[i])
-            for i in elite_indices
-        ]
+        elites = [copy.deepcopy(self.population[i]) for i in elite_indices]
 
         new_population = []
 
         # Elites
         for elite in elites:
-            elite.reward_history = []
+            elite.reward_history.clear()
             elite.fitness = 0.0
+            elite.policy_state_dict = None
             new_population.append(elite)
 
         # Mutated offspring
         while len(new_population) < self.population_size - fresh_count:
-            parent = elites[
-                self.np_rng.integers(len(elites))
-            ]
+            parent = elites[self.np_rng.integers(len(elites))]
 
             child = copy.deepcopy(parent)
             self._mutate(child)
 
-            child.reward_history = []
+            child.reward_history.clear()
             child.fitness = 0.0
+            child.policy_state_dict = None
 
             new_population.append(child)
 
         # Fresh genomes
         for _ in range(fresh_count):
-            new_population.append(
-                EvoPPOIndividual(random_genome(self.np_rng))
-            )
+            new_population.append(EvoPPOIndividual(random_genome(self.np_rng)))
 
-        # Initialize the next generation.
         self.population = new_population
-        self.fitness = np.zeros(self.population_size, dtype=np.float32)
         self.current_index = 0
 
         self.generation_start_state = next_generation_start_state
 
-        # Reset the best-candidate tracker for the new generation.
-        self.generation_best_fitness = -np.inf
-        self.generation_best_genome = None
-        self.generation_best_weights = None
-
-        # Start the first individual from the inherited weights.
+        self.eval_mode = False
         self._restore_policy(
             state_dict=self.generation_start_state,
             genome=self.population[0].genome
         )
+        self.policy.setTrainMode()
 
         print("New generation initialized.")
 
     # Mutation
     def _mutate(self, individual):
-
         self._mutate_genome(individual.genome)
-
         return individual
     
     def _mutate_genome(self, genome):
@@ -1932,39 +1909,25 @@ class EvoPPOAgent(CognitiveAgent):
 
         # Discount factor
         genome["gamma"] = float(np.clip(
-            genome["gamma"] + self.np_rng.normal(0, s * 0.05),
-            0.95,
-            0.999
+            genome["gamma"] + self.np_rng.normal(0, s * 0.05), 0.95, 0.999
         ))
 
         # GAE lambda
         genome["lam"] = float(np.clip(
-            genome["lam"] + self.np_rng.normal(0, s * 0.05),
-            0.90,
-            0.99
+            genome["lam"] + self.np_rng.normal(0, s * 0.05), 0.90, 0.99
         ))
 
         # PPO clipping threshold
         genome["clip_eps"] = float(np.clip(
-            genome["clip_eps"] + self.np_rng.normal(0, s * 0.05),
-            0.05,
-            0.40
+            genome["clip_eps"] + self.np_rng.normal(0, s * 0.05), 0.05, 0.40
         ))
 
         # TX entropy coefficient: multiplicative mutation
-        genome["entropy_coef_tx"] *= np.exp(
-            self.np_rng.normal(0, s)
-        )
-        genome["entropy_coef_tx"] = float(np.clip(
-            genome["entropy_coef_tx"],
-            1e-5,
-            0.05
-        ))
+        genome["entropy_coef_tx"] *= np.exp(self.np_rng.normal(0, s))
+        genome["entropy_coef_tx"] = float(np.clip(genome["entropy_coef_tx"], 1e-5, 0.05))
 
         # Observation entropy coefficient
-        genome["entropy_coef_obs"] *= np.exp(
-            self.np_rng.normal(0, s)
-        )
+        genome["entropy_coef_obs"] *= np.exp(self.np_rng.normal(0, s))
         genome["entropy_coef_obs"] = float(np.clip(
             genome["entropy_coef_obs"],
             1e-5,
@@ -2003,14 +1966,11 @@ class EvoPPOAgent(CognitiveAgent):
     def save(self, path):
 
         checkpoint = {
-
             # policy
-            "policy_checkpoint":
-                self.policy.get_checkpoint(),
+            "policy_checkpoint": self.policy.get_checkpoint(),
 
             # evolutionary state
             "population": copy.deepcopy(self.population),
-            "fitness": self.fitness,
             "current_index": self.current_index,
 
             # config
@@ -2020,25 +1980,10 @@ class EvoPPOAgent(CognitiveAgent):
             "fresh_fraction": self.fresh_fraction,
 
             # RNG
-            "numpy_rng_state":
-                self.np_rng.bit_generator.state,
+            "numpy_rng_state": self.np_rng.bit_generator.state,
+            "generation_start_state": self._snapshot_state_dict(self.generation_start_state),
 
-                "generation_start_state": self._snapshot_state_dict(
-                self.generation_start_state
-            ),
-
-            "generation_best_fitness": self.generation_best_fitness,
-            "generation_best_genome": copy.deepcopy(
-                self.generation_best_genome
-            ),
-            "generation_best_weights": (
-                None if self.generation_best_weights is None
-                else self._snapshot_state_dict(self.generation_best_weights)
-            ),
-
-            "latest_generation_best_genome": copy.deepcopy(
-                self.latest_generation_best_genome
-            ),
+            "latest_generation_best_genome": copy.deepcopy(self.latest_generation_best_genome),
             "latest_generation_best_weights": (
                 None if self.latest_generation_best_weights is None
                 else self._snapshot_state_dict(
@@ -2050,7 +1995,6 @@ class EvoPPOAgent(CognitiveAgent):
         torch.save(checkpoint, path)
 
     def load(self, path, map_location=None):
-
         checkpoint = torch.load(
             path,
             map_location=map_location,
@@ -2058,52 +2002,24 @@ class EvoPPOAgent(CognitiveAgent):
         )
 
         # restore evolution state
-
         self.population = checkpoint["population"]
-
-        self.fitness = checkpoint["fitness"]
 
         self.current_index = checkpoint["current_index"]
 
         # restore RNG
-
-        self.np_rng.bit_generator.state = checkpoint[
-            "numpy_rng_state"
-        ]
+        self.np_rng.bit_generator.state = checkpoint["numpy_rng_state"]
 
         # restore current genome
-
-        current_genome = self.population[
-            self.current_index
-        ].genome
+        current_genome = self.population[self.current_index].genome
 
         self.policy.set_genome(current_genome)
 
         # restore network
-
-        self.policy.load_checkpoint(
-            checkpoint["policy_checkpoint"],
-            map_location=map_location
-        )
+        self.policy.load_checkpoint(checkpoint["policy_checkpoint"], map_location=map_location)
 
         self.generation_start_state = checkpoint["generation_start_state"]
-
-        self.generation_best_fitness = checkpoint.get(
-            "generation_best_fitness", -np.inf
-        )
-        self.generation_best_genome = checkpoint.get(
-            "generation_best_genome"
-        )
-        self.generation_best_weights = checkpoint.get(
-            "generation_best_weights"
-        )
-
-        self.latest_generation_best_genome = checkpoint.get(
-            "latest_generation_best_genome"
-        )
-        self.latest_generation_best_weights = checkpoint.get(
-            "latest_generation_best_weights"
-        )
+        self.latest_generation_best_genome = checkpoint.get("latest_generation_best_genome")
+        self.latest_generation_best_weights = checkpoint.get("latest_generation_best_weights")
     
 def random_genome(np_rng):
     return {
@@ -2214,7 +2130,7 @@ class AblatedEvoPPOAgent(CognitiveAgent):
             currentObservationCenters=self.currentObservationCenters,
             observationCenterPerSnapshot=observation_centers,
             cpiIndex=self.cpiIndex,
-            eval_mode=self.eval_mode,
+            eval_mode=(self.eval_mode or self.validation_mode or self.is_generation_complete()),
             obs_only=obs_only
         )
 
@@ -2228,7 +2144,7 @@ class AblatedEvoPPOAgent(CognitiveAgent):
             )
 
     def update(self):
-        if not self.eval_mode:
+        if not (self.eval_mode or self.validation_mode):
             observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
         
             self.policy.update(self.lastPulseStates, self.currentObservationCenters, observation_centers, self.currentAction, self.fftSize, self.cpiIndex)
