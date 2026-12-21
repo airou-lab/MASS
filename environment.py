@@ -1,8 +1,21 @@
 import os
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 
+# NUM_THREADS = 2
+
+# os.environ["OMP_NUM_THREADS"] = str(NUM_THREADS)
+# os.environ["MKL_NUM_THREADS"] = str(NUM_THREADS)
+# os.environ["OPENBLAS_NUM_THREADS"] = str(NUM_THREADS)
+# os.environ["NUMEXPR_NUM_THREADS"] = str(NUM_THREADS)
+
 import colorsys
 import torch
+# torch.set_num_threads(NUM_THREADS)
+# torch.set_num_interop_threads(1)
+
+# print("PyTorch threads:", torch.get_num_threads())
+# print("PyTorch inter-op threads:", torch.get_num_interop_threads())
+
 import numpy as np
 import pandas as pd
 import itertools
@@ -19,9 +32,9 @@ from rewards import Rewards
 from signal_processing import SignalProcessor
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap, BoundaryNorm
-from matplotlib.ticker import FuncFormatter
 from Agents.Checkpoints.checkpoint_utils import load_agents, save_agents
 from collections import defaultdict
+import time
 
 torch.backends.cudnn.deterministic = True
 torch.backends.cudnn.benchmark = False
@@ -426,9 +439,7 @@ class Environment:
 
         start_freq = (
             self.cfg.STARTING_FREQUENCY_MAP[
-                self.cfg.STORED_STATE_MAP[
-                    self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE]
-                ]
+                self.cfg.STORED_STATE_MAP[self.cfg.SPECTRUM_FILES[self.cfg.DATA_CHOICE]]
             ]
         )
 
@@ -436,31 +447,19 @@ class Environment:
 
         # Build agile spectra
         for m,(cf,bw) in enumerate(actions):
-
             bw_bins = max(1, int(np.round(bw / self.cfg.BIN_SIZE)))
-
             center_bin = int(np.round( (cf-start_freq) / self.cfg.BIN_SIZE ))
-
             lo = max(0, center_bin-bw_bins // 2)
-
             hi = min(FFT_SIZE, lo+bw_bins)
-
             waveform_matrix[m, lo:hi] = 1.0
 
         # Time-domain pulse
         tx = np.fft.ifft(waveform_matrix, axis=1)
-
-        fc = np.mean([
-            a[0] * 1e6
-            for a in actions
-        ])
+        fc = np.mean([a[0] * 1e6 for a in actions])
 
         wavelength = c / fc
-
         fd = (2 * target_velocity_mps / wavelength)
-
         delay_sec = (2 * target_range_m / c)
-
         delay_samples = int(np.round(delay_sec * Fs))
 
         if delay_samples >= PRI_samples:
@@ -470,11 +469,8 @@ class Environment:
 
         # Build echoes
         for p in range(CPI):
-
             phase = np.exp(1j * 2 * np.pi * fd * p * PRI)
-
             usable = min(FFT_SIZE, PRI_samples - delay_samples)
-
             rx[p, delay_samples: delay_samples+usable] += (tx[p,:usable] * phase)
 
         # Noise
@@ -486,37 +482,27 @@ class Environment:
 
         # Matched filter
         range_profiles = np.zeros((CPI, PRI_samples), dtype=np.complex64)
-
         for p in range(CPI):
             mf = np.conj(tx[p][::-1])
-
             range_profiles[p] = np.convolve(rx[p], mf, mode='same')
 
         # Remove MF centering offset
         mf_delay = FFT_SIZE // 2
-
         range_profiles = np.roll(range_profiles, -mf_delay, axis=1)
 
         # Doppler FFT
         rdm = np.fft.fftshift(np.fft.fft(range_profiles, axis=0), axes=0)
-
         mag = np.abs(rdm)
-
         mag /= (np.max(mag) + 1e-12)
-
         rdm_db = 20 * np.log10(mag + 1e-12)
-
         rdm_db = np.clip(rdm_db, -40, 0)
 
         # Axes
         range_axis = (np.arange(PRI_samples) * Ts * c / 2)
-
         doppler_hz = np.fft.fftshift(np.fft.fftfreq(CPI, PRI))
-
         velocity_axis = (doppler_hz * wavelength / 2)
 
         plt.figure(figsize=(10,7))
-
         plt.imshow(
             rdm_db.T,
             extent=[
@@ -531,16 +517,11 @@ class Environment:
         )
 
         plt.xlabel("Velocity (m/s)")
-
         plt.ylabel("Range (m)")
-
         plt.colorbar(label="dB")
-
         plt.title(f"{agent.__class__.__name__}")
-
         plt.xlim(-20, 20)      # velocity axis (m/s)
         plt.ylim(900, 1100)   # range axis (m)
-
         plt.tight_layout()
 
     def save_plot(self, filename):
@@ -895,8 +876,8 @@ class Environment:
         datasets = {}
 
         train_split = self.cfg.TRAIN_SPLIT
-        eval_split = self.cfg.EVAL_SPLIT
         validation_split = self.cfg.VALIDATION_SPLIT
+        eval_split = self.cfg.EVAL_SPLIT
 
         self.totalTrainSnapshots = 0
 
@@ -908,12 +889,12 @@ class Environment:
 
             train_end = int(n * train_split)
             self.totalTrainSnapshots += train_end
-            eval_end = train_end + int(n * eval_split)
-            validation_end = min(eval_end + int(n * validation_split), n)
+            validation_end = train_end + int(n * validation_split)
+            eval_end = min(validation_end + int(n * eval_split), n)
 
             train = states[:train_end]
-            eval = states[train_end:eval_end]
-            validation = states[eval_end:validation_end]
+            validation = states[train_end:validation_end]
+            eval = states[validation_end:eval_end]
 
             datasets[choice] = {
                 "name": choice,
@@ -1528,6 +1509,7 @@ class Environment:
 
         # 3. Create shuffled temporal training blocks.
         training_schedule = self.make_training_schedule(datasets)
+        block_timings = []
 
         print("\n" + "=" * 70)
         print("TRAINING ACROSS RECORDINGS")
@@ -1539,6 +1521,9 @@ class Environment:
                 f"| Recording: {block['name']} "
                 f"| Samples: {len(block['states']):,}"
             )
+
+            # Start timing this block.
+            block_start = time.perf_counter()
 
             self._prepare_agents_for_segment(
                 cognitiveAgents,
@@ -1561,17 +1546,57 @@ class Environment:
                 observationStates=observationStates
             )
 
+            training_time = time.perf_counter() - block_start
+            validation_time = 0.0
+
            # Check for populations requiring validation.
-            pending_agents = [
-                agent for agent in cognitiveAgents if agent.has_pending_validation()
-            ]
+            pending_agents = [agent for agent in cognitiveAgents if agent.has_pending_validation()]
 
             if pending_agents:
                 print("\n" + "=" * 70)
                 print("EvoPPO POPULATION VALIDATION")
                 print("=" * 70)
 
+                validation_start = time.perf_counter()
+
                 self.run_agent_validation(datasets=datasets, pending_agents=pending_agents)
+
+                validation_time = time.perf_counter() - validation_start
+
+            total_time = time.perf_counter() - block_start
+
+            block_timings.append({
+                "block": block_idx + 1,
+                "recording": block["name"],
+                "training_time": training_time,
+                "validation_time": validation_time,
+                "total_time": total_time
+            })
+
+            print(
+                f"\nBlock timing:"
+                f"\n  Training:   {training_time:.2f} s"
+                f"\n  Validation: {validation_time:.2f} s"
+                f"\n  Total:      {total_time:.2f} s"
+            )
+
+        print("\n" + "=" * 70)
+        print("TRAINING COMPUTATIONAL COST SUMMARY")
+        print("=" * 70)
+        total_training = sum(x["training_time"] for x in block_timings)
+        total_validation = sum(x["validation_time"] for x in block_timings)
+        total_runtime = sum(x["total_time"] for x in block_timings)
+        print(f"{'Block':<10} {'Training (s)':>15} {'Validation (s)':>17} {'Total (s)':>13}")
+        for result in block_timings:
+            print(
+                f"{result['block']:<10} "
+                f"{result['training_time']:>15.2f} "
+                f"{result['validation_time']:>17.2f} "
+                f"{result['total_time']:>13.2f}"
+            )
+
+        print("-" * 60)
+        print(f"{'TOTAL':<10} {total_training:>15.2f} {total_validation:>17.2f} {total_runtime:>13.2f}")
 
         # 4. Finish training.
         print("\n" + "=" * 70)
@@ -1803,7 +1828,7 @@ class Environment:
                 agent=agent,
                 target_range_m=1040,
                 target_velocity_mps=10,
-                cpi_start=int(len(agent.allActions)*self.cfg.TRAIN_SPLIT)
+                cpi_start=int(self.totalTrainSnapshots // 20 )
             )
             self.save_plot(self.cfg.EXPERIMENT_NAME + "_range_doppler_" + agent.__class__.__name__ + str(agentI) + ".png")
 
@@ -2420,9 +2445,6 @@ class Environment:
         self.cfg.MULTI_AGENT = False
         currentState = staticState = self.initState() # S
         occupiedBwPerIteration = []
-        spectrumSampleSize=self.cfg.SPECTRUM_SAMPLE_SIZE
-        allStates = []
-        deadspace = [] # MHz
         staticAgentRNG = np.random.default_rng(self.cfg.SEED)
         self.cfg.SEED += 1
         ddrqnSeed = self.cfg.SEED
@@ -2699,19 +2721,7 @@ class Environment:
                 staticState=staticState, 
                 cognitiveAgents=cognitiveAgents
             )
-            # Only build labeled state for final sample size
-            if i >= iterations-spectrumSampleSize: 
-                allStates.append(self.build_labeled_state(
-                    staticState=staticState,
-                    listOfAgents=cognitiveAgents,
-                    binOwnership=binOwnership
-                ))
-            deadSpaceInterval = self.getLargestDeadSpaceInterval(currentState)
-            if deadSpaceInterval == None:
-                deadspace.append(0)
-            else: 
-                deadspace.append((deadSpaceInterval[1] - deadSpaceInterval[0]) * self.cfg.BIN_SIZE)
-            
+
             # Compute reward for cognitive agents
             Rewards.computeRewardsForAgents(
                 cognitiveAgents=cognitiveAgents,

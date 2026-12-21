@@ -2,7 +2,7 @@
 SIM_MODE = False          # True = synthetic, False = live spectrum
 MULTI_AGENT = True
 EVAL_MODE = False
-RANDOM_START_INDICES = False
+RANDOM_START_INDICES = True
 
 DEVICE = "cpu" # "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 42069
@@ -23,9 +23,9 @@ DATA_CHOICES = ["sim_500k", "sim_1M", "245", "u245", "264", "u264"]
 
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
-TRAIN_SPLIT = 0.70
-VALIDATION_SPLIT = 0.05
-EVAL_SPLIT = 0.25
+TRAIN_SPLIT = 0.78
+VALIDATION_SPLIT = 0.02
+EVAL_SPLIT = 0.2
 
 TRAIN_BLOCK_SIZE = 205_000
 SHUFFLE_TRAIN_BLOCKS = True

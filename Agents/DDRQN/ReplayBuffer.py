@@ -5,7 +5,7 @@ import numpy as np
 import torch
 
 class ReplayBuffer:
-    def __init__(self, capacity=20000, sequence_length=8):
+    def __init__(self, capacity=2000, sequence_length=8):
         self.buffer = deque(maxlen=capacity)
         self.sequence_length = sequence_length
         self.capacity = capacity
@@ -35,13 +35,13 @@ class ReplayBuffer:
             evicted_id = self.buffer[0]["transition_id"]
 
         record = {
-            "s": np.asarray(s, dtype=np.float32),
+            "s": np.asarray(s, dtype=np.uint8),
             "centers": np.asarray(centers, dtype=np.float32),
             "prev_action": np.asarray(prev_action, dtype=np.float32),
             "cpi": np.asarray(cpi, dtype=np.float32),
             "a": int(a),
             "r": float(r),
-            "s_next": np.asarray(s_next, dtype=np.float32),
+            "s_next": np.asarray(s_next, dtype=np.uint8),
             "centers_next": np.asarray(centers_next, dtype=np.float32),
             "prev_action_next": np.asarray(prev_action_next, dtype=np.float32),
             "cpi_next": np.asarray(cpi_next, dtype=np.float32),
@@ -84,10 +84,7 @@ class ReplayBuffer:
                 self.valid_sequences.append(seq)
 
         # Periodically reclaim obsolete references
-        if (
-            self.valid_head > 4096
-            and self.valid_head > len(self.valid_sequences) // 2
-        ):
+        if self.valid_head > 256:
             self.valid_sequences = self.valid_sequences[self.valid_head:]
             self.valid_head = 0
 

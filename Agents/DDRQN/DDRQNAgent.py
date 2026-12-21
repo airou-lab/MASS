@@ -89,7 +89,7 @@ class DDRQNAgent(CognitiveAgent):
 
     def selectAction(self, eval_mode, obs_only=False):
 
-        state_np = np.stack(self.lastPulseStates).astype(np.float32)
+        state_np = np.stack(self.lastPulseStates).astype(np.uint8)
         num_snapshots = len(state_np)
 
         self.state_t = state_np.copy()
@@ -335,7 +335,7 @@ class DDRQNAgent(CognitiveAgent):
             and len(self.pulseRewards) == 0
         ):
 
-            state_next = np.stack(self.lastPulseStates).astype(np.float32).copy()
+            state_next = np.stack(self.lastPulseStates).astype(np.uint8)
     
             if self.fullObservation:
                 centers_next = None
