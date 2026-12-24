@@ -84,14 +84,14 @@ class CognitiveAgent(Agent, ABC):
         return (centerFreq, intervalBW)
     
     @abstractmethod
-    def save(self, path):
+    def save(self, path, save_outer_policy_only=False):
         """
         Save model/checkpoint to disk.
         """
         pass
 
     @abstractmethod
-    def load(self, path, map_location=None):
+    def load(self, path, map_location=None, load_outer_policy_only=False):
         """
         Load model/checkpoint from disk.
         """

@@ -8,7 +8,7 @@ from Agents.Util.NormalWithRNG import NormalWithRNG
 class RecurrentSpectrumPPO(nn.Module):
     def __init__(
         self,
-        genome,
+        hyperparameters,
         fftSize=1024,
         seed=None,
         device="cpu",
@@ -25,7 +25,7 @@ class RecurrentSpectrumPPO(nn.Module):
         batch_size=16
     ):
         super().__init__()
-        self.genome = genome
+        self.hyperparameters = hyperparameters
         self.fftSize = fftSize
         self.seed = seed
         self.device = device
@@ -52,7 +52,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
         self.optimizer = torch.optim.Adam(
             self.parameters(),
-            lr=self.genome["lr"],
+            lr=self.hyperparameters["lr"],
             betas=(0.9, 0.999),
             eps=1e-8
         )
@@ -410,7 +410,7 @@ class RecurrentSpectrumPPO(nn.Module):
                 obs_log_std = torch.clamp(obs_log_std[:, -1], -3, 0)
                 obs_std = obs_log_std.exp()
 
-                if self.eval_mode:
+                if eval_mode:
                     obs_raw_action = obs_mu
                 else:
                     obs_dist = NormalWithRNG(obs_mu, obs_std)
@@ -425,7 +425,7 @@ class RecurrentSpectrumPPO(nn.Module):
                 newObservationCenters = None
 
             # TX action
-            if self.eval_mode:
+            if eval_mode:
                 if not obs_only:
                     tx_raw_action = tx_mu
                 else:
@@ -459,7 +459,7 @@ class RecurrentSpectrumPPO(nn.Module):
                 bandwidth = (tx_action[0, 1].item() + 1) / 2
 
             # PPO rollout storage
-            if not self.eval_mode:
+            if not eval_mode:
                 # Observation log probability
                 if not self.fullObservation:
                     obs_log_prob = obs_dist.log_prob(obs_raw_action).sum(dim=-1)
@@ -513,7 +513,7 @@ class RecurrentSpectrumPPO(nn.Module):
     def update(self, lastPulseStates, currentObservationCenters, observationCentersPerIteration, currentAction, fftSize, cpiIndex):
     
         if len(self.rewards) < self.horizon:
-            return
+            return False
 
         device = self.device
         H = len(self.rewards)
@@ -629,15 +629,15 @@ class RecurrentSpectrumPPO(nn.Module):
         for t in reversed(range(H)):
             delta = (
                 rewards[t]
-                + self.genome["gamma"]
+                + self.hyperparameters["gamma"]
                 * next_value
                 * (1.0 - dones[t])
                 - values[t]
             )
             gae = (
                 delta
-                + self.genome["gamma"]
-                * self.genome["lam"]
+                + self.hyperparameters["gamma"]
+                * self.hyperparameters["lam"]
                 * (1.0 - dones[t])
                 * gae
             )
@@ -665,7 +665,7 @@ class RecurrentSpectrumPPO(nn.Module):
         num_seq = H // seq_len
 
         if num_seq == 0:
-            return
+            return False
 
         usable = num_seq * seq_len
 
@@ -823,7 +823,7 @@ class RecurrentSpectrumPPO(nn.Module):
                 )
 
                 tx_clip_fraction = (
-                    ((tx_ratio - 1.0).abs() > self.genome["clip_eps"]).float()
+                    ((tx_ratio - 1.0).abs() > self.hyperparameters["clip_eps"]).float()
                 )
 
                 self._record_update_diag(
@@ -852,8 +852,8 @@ class RecurrentSpectrumPPO(nn.Module):
                 tx_surr2 = (
                     torch.clamp(
                         tx_ratio,
-                        1.0 - self.genome["clip_eps"],
-                        1.0 + self.genome["clip_eps"]
+                        1.0 - self.hyperparameters["clip_eps"],
+                        1.0 + self.hyperparameters["clip_eps"]
                     )
                     * adv_batch
                 )
@@ -884,7 +884,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
                     obs_ratio = torch.exp(new_obs_log_prob - old_obs_log_batch)
                     obs_approx_kl = (old_obs_log_batch - new_obs_log_prob)
-                    obs_clip_fraction = (((obs_ratio - 1.0).abs() > self.genome["clip_eps"]).float())
+                    obs_clip_fraction = (((obs_ratio - 1.0).abs() > self.hyperparameters["clip_eps"]).float())
 
                     self._record_update_diag("obs_kl", obs_approx_kl)
                     self._record_update_diag("obs_clip_frac", obs_clip_fraction)
@@ -894,8 +894,8 @@ class RecurrentSpectrumPPO(nn.Module):
                     obs_surr2 = (
                         torch.clamp(
                             obs_ratio,
-                            1.0 - self.genome["clip_eps"],
-                            1.0 + self.genome["clip_eps"]
+                            1.0 - self.hyperparameters["clip_eps"],
+                            1.0 + self.hyperparameters["clip_eps"]
                         ) * adv_batch
                     )
 
@@ -965,8 +965,8 @@ class RecurrentSpectrumPPO(nn.Module):
                     tx_policy_loss
                     + obs_policy_loss
                     + value_loss
-                    - self.genome["entropy_coef_tx"] * tx_entropy
-                    - self.genome["entropy_coef_obs"] * obs_entropy
+                    - self.hyperparameters["entropy_coef_tx"] * tx_entropy
+                    - self.hyperparameters.get('entropy_coef_obs', 0.0) * obs_entropy
                 )
 
                 # Backpropagation
@@ -999,6 +999,8 @@ class RecurrentSpectrumPPO(nn.Module):
         # Periodic diagnostics
         if self.action_count % (self.horizon*5) == 0:
             self._flush_update_diagnostics()
+        
+        return True
 
     
     def _chunk_initial_hidden(self, usable, seq_len, device):
@@ -1067,7 +1069,7 @@ class RecurrentSpectrumPPO(nn.Module):
 
     def beginEpisode(self):
         if self.episode_active:
-            raise RuntimeError("Cannot begin a new Evo-PPO episode before ending the previous one.")
+            raise RuntimeError("Cannot begin a new Meta-PPO episode before ending the previous one.")
         self.reset_recurrent_state()
         self.clear_rollout()
         self.episode_active = True
@@ -1079,38 +1081,20 @@ class RecurrentSpectrumPPO(nn.Module):
         self.reset_recurrent_state()
         self.episode_active = False
 
-    def set_genome(self, genome):
-        self.genome = copy.deepcopy(genome)
+    def set_hyperparameters(self, hyperparameters):
+        """
+        Update PPO hyperparameters without resetting:
+        - Policy weights
+        - Adam momentum
+        - Adam variance estimates
+        - Recurrent state
+        - Rollout state
+        """
 
-        # Update optimizer learning rate.
+        self.hyperparameters.update(copy.deepcopy(hyperparameters))
+
         for param_group in self.optimizer.param_groups:
-            param_group["lr"] = self.genome["lr"]
-
-        # Clear Adam momentum and variance estimates.
-        self.optimizer.state.clear()
-
-        # Reset recurrent state and rollout data.
-        self.reset()
-
-    def get_checkpoint(self):
-        return {
-            "model_state_dict": self.state_dict(),
-            "optimizer_state_dict": self.optimizer.state_dict(),
-            "genome": copy.deepcopy(self.genome),
-
-            "torch_rng_state": self.torchRng.get_state(),
-            "seed": self.seed
-        }
-
-    def load_checkpoint(self, checkpoint, map_location=None):
-        self.load_state_dict(checkpoint["model_state_dict"])
-        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
-        self.genome = copy.deepcopy(checkpoint["genome"])
-
-        if "torch_rng_state" in checkpoint:
-            self.torchRng.set_state(checkpoint["torch_rng_state"])
-
-        self.seed = checkpoint["seed"]
+            param_group["lr"] = self.hyperparameters["lr"]
 
     def _record_policy_diagnostics(
             self,
@@ -1172,7 +1156,7 @@ class RecurrentSpectrumPPO(nn.Module):
             }
 
         print("\n" + "=" * 80)
-        print(f"Evo-PPO diagnostics @ {self.action_count:,} actions")
+        print(f"Meta-PPO diagnostics @ {self.action_count:,} actions")
         print("=" * 80)
 
         # TX policy
@@ -1280,8 +1264,8 @@ class RecurrentSpectrumPPO(nn.Module):
 
         print(
             f"LR={lr:.3e} | "
-            f"TX entropy coef={self.genome['entropy_coef_tx']:.6f} | "
-            f"OBS entropy coef={self.genome['entropy_coef_obs']:.6f}"
+            f"TX entropy coef={self.hyperparameters['entropy_coef_tx']:.6f} | "
+            f"OBS entropy coef={self.hyperparameters.get('entropy_coef_obs', 0.0):.6f}"
         )
         print("=" * 80 + "\n")
 
@@ -1325,7 +1309,7 @@ class RecurrentSpectrumPPO(nn.Module):
     
     def _flush_update_diagnostics(self):
         print("\n" + "=" * 90)
-        print(f"Evo-PPO diagnostics @ {self.action_count:,} actions")
+        print(f"Meta-PPO diagnostics @ {self.action_count:,} actions")
         print("=" * 90)
 
         def line(label, name, fmt=".5f"):
@@ -1384,13 +1368,13 @@ class RecurrentSpectrumPPO(nn.Module):
         print(f"Learning rate       {lr:.6e}")
         print(
             f"TX entropy coef     "
-            f"{self.genome['entropy_coef_tx']:.6f}"
+            f"{self.hyperparameters['entropy_coef_tx']:.6f}"
         )
         print(
             f"OBS entropy coef    "
-            f"{self.genome['entropy_coef_obs']:.6f}"
+            f"{self.hyperparameters.get('entropy_coef_obs', 0.0):.6f}"
         )
-        print(f"Clip epsilon        {self.genome['clip_eps']:.4f}")
+        print(f"Clip epsilon        {self.hyperparameters['clip_eps']:.4f}")
         print("=" * 90 + "\n")
 
         for key in self._update_diag:
@@ -1399,665 +1383,366 @@ class RecurrentSpectrumPPO(nn.Module):
         while self.next_log_action <= self.action_count:
             self.next_log_action += self.log_every 
 
-class EvoPPOIndividual:
-    def __init__(self, genome):
-        self.genome = copy.deepcopy(genome)
-        self.reward_history = []
-        self.fitness = 0.0
-
-        # Trained policy weights produced by this individual.
-        self.policy_state_dict = None
-
-    def record_reward(self, reward):
-        self.reward_history.append(reward)
-    
-    def calculate_fitness(self):
-        if not self.reward_history:
-            self.fitness = -np.inf
-        else:
-            self.fitness = float(np.mean(self.reward_history))
-
-        return self.fitness
-    
-class EvoPPOAgent(CognitiveAgent):
+class HyperparameterPPO(nn.Module):
     def __init__(
         self,
-        population_size,
-        base_genome=None,
-        mutation_scale=0.05,
-        elite_fraction=0.3,
-        fresh_fraction=0.1,
+        base_hyperparameters,
+        hyperparameter_names,
+        state_dim=8,
+        hidden_dim=64,
+        lr=1e-4,
+        gamma=0.99,
+        lam=0.95,
+        clip_eps=0.2,
+        entropy_coef=0.01,
+        num_epochs=8,
+        batch_size=8,
+        initial_std=0.2,
+        device="cpu",
+        seed=None
+    ):
+        super().__init__()
+
+        self.device = device
+        self.gamma = gamma
+        self.lam = lam
+        self.clip_eps = clip_eps
+        self.entropy_coef = entropy_coef
+        self.num_epochs = num_epochs
+        self.batch_size = batch_size
+
+        self.hyperparameter_names = list(hyperparameter_names)
+        self.action_dim = len(self.hyperparameter_names)
+
+        if self.action_dim == 0:
+            raise ValueError("At least one hyperparameter must be optimized.")
+
+        missing = [
+            name for name in self.hyperparameter_names
+            if name not in base_hyperparameters
+        ]
+        if missing:
+            raise ValueError(f"Missing base hyperparameters: {missing}")
+
+        self.rng = torch.Generator(device=device)
+        if seed is not None:
+            self.rng.manual_seed(seed)
+
+        # Actor
+        self.actor = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, self.action_dim)
+        )
+
+        self.log_std = nn.Parameter(
+            torch.full((self.action_dim,), np.log(initial_std))
+        )
+
+        # Critic
+        self.critic = nn.Sequential(
+            nn.Linear(state_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Tanh(),
+            nn.Linear(hidden_dim, 1)
+        )
+
+        nn.init.orthogonal_(self.actor[-1].weight, gain=0.01)
+        nn.init.zeros_(self.actor[-1].bias)
+
+        nn.init.orthogonal_(self.critic[-1].weight, gain=1.0)
+        nn.init.zeros_(self.critic[-1].bias)
+
+        # Initialize actor output to produce base hyperparameters.
+        base_action = self._hyperparameters_to_action(base_hyperparameters)
+
+        base_mu = np.arctanh(np.clip(base_action, -0.99, 0.99))
+
+        with torch.no_grad():
+            self.actor[-1].weight.zero_()
+            self.actor[-1].bias.copy_(
+                torch.as_tensor(
+                    base_mu,
+                    dtype=self.actor[-1].bias.dtype
+                )
+            )
+
+        self.optimizer = torch.optim.Adam(
+            self.parameters(),
+            lr=lr,
+            eps=1e-5
+        )
+
+        self.rollout = []
+
+        self.to(device)
+
+    def _hyperparameters_to_action(self, hyperparameters):
+        """
+        Convert base hyperparameters into normalized actions in [-1, 1].
+        Must be the inverse of action_to_hyperparameters().
+        """
+        actions = []
+
+        for name in self.hyperparameter_names:
+            low, high = HYPERPARAMETER_RANGES[name]
+            value = float(hyperparameters[name])
+
+            if name in ("lr", "entropy_coef_tx", "entropy_coef_obs"):
+                if value <= 0:
+                    raise ValueError(f"{name} must be positive, got {value}")
+
+                normalized = ((np.log10(value) - np.log10(low)) / (np.log10(high) - np.log10(low)))
+            else:
+                normalized = (value - low) / (high - low)
+
+            if not 0.0 <= normalized <= 1.0:
+                raise ValueError(
+                    f"Base {name}={value} is outside "
+                    f"its range [{low}, {high}]."
+                )
+
+            actions.append(2.0 * normalized - 1.0)
+
+        return np.asarray(actions, dtype=np.float32)
+
+    def distribution(self, states):
+        mu = self.actor(states)
+        std = self.log_std.clamp(-3, 1).exp().expand_as(mu)
+
+        return torch.distributions.Normal(mu, std)
+
+    def select_action(self, state):
+        state = torch.as_tensor(
+            state,
+            dtype=torch.float32,
+            device=self.device
+        ).view(1, -1)
+
+        with torch.no_grad():
+            dist = self.distribution(state)
+
+            mu = self.actor(state)
+            std = self.log_std.clamp(-3, 1).exp().expand_as(mu)
+
+            noise = torch.randn(
+                mu.shape,
+                generator=self.rng,
+                device=self.device
+            )
+
+            raw_action = mu + std * noise
+            action = torch.tanh(raw_action)
+
+            log_prob = (
+                dist.log_prob(raw_action).sum(dim=-1)
+                - torch.log(
+                    1.0 - action.pow(2) + 1e-6
+                ).sum(dim=-1)
+            )
+
+            value = self.critic(state).squeeze(-1)
+
+        return (
+            action.squeeze(0).cpu().numpy(),
+            raw_action.squeeze(0).detach(),
+            log_prob.squeeze(0).detach(),
+            value.squeeze(0).detach()
+        )
+
+    def store_transition(
+        self,
+        state,
+        raw_action,
+        log_prob,
+        value,
+        reward,
+        done,
+        next_state
+    ):
+        self.rollout.append({
+            "state": torch.as_tensor(
+                state, dtype=torch.float32
+            ).detach().cpu(),
+
+            "raw_action": raw_action.detach().cpu(),
+            "log_prob": log_prob.detach().cpu(),
+            "value": value.detach().cpu(),
+
+            "reward": float(reward),
+            "done": float(done),
+
+            "next_state": torch.as_tensor(
+                next_state, dtype=torch.float32
+            ).detach().cpu()
+        })
+
+    def update(self):
+        if len(self.rollout) < self.batch_size:
+            return
+
+        states = torch.stack([x["state"] for x in self.rollout]).to(self.device)
+
+        raw_actions = torch.stack([x["raw_action"] for x in self.rollout]).to(self.device)
+
+        old_log_probs = torch.stack([x["log_prob"] for x in self.rollout]).to(self.device)
+
+        values = torch.stack([x["value"] for x in self.rollout]).to(self.device)
+
+        rewards = torch.tensor(
+            [x["reward"] for x in self.rollout],
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        dones = torch.tensor(
+            [x["done"] for x in self.rollout],
+            dtype=torch.float32,
+            device=self.device
+        )
+
+        next_states = torch.stack([x["next_state"] for x in self.rollout]).to(self.device)
+
+        with torch.no_grad():
+            next_values = self.critic(next_states).squeeze(-1)
+
+            advantages = torch.zeros_like(rewards)
+            gae = torch.zeros((), device=self.device)
+
+            for t in reversed(range(len(rewards))):
+                delta = (
+                    rewards[t]
+                    + self.gamma * next_values[t] * (1 - dones[t])
+                    - values[t]
+                )
+
+                gae = (
+                    delta
+                    + self.gamma * self.lam
+                    * (1 - dones[t]) * gae
+                )
+
+                advantages[t] = gae
+
+            returns = advantages + values
+
+            advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+
+        n = len(rewards)
+
+        for _ in range(self.num_epochs):
+            permutation = torch.randperm(
+                n,
+                device=self.device,
+                generator=self.rng
+            )
+
+            for start in range(0, n, self.batch_size):
+                idx = permutation[start:start + self.batch_size]
+
+                state_batch = states[idx]
+                action_batch = raw_actions[idx]
+
+                adv_batch = advantages[idx]
+                return_batch = returns[idx]
+                old_log_batch = old_log_probs[idx]
+
+                dist = self.distribution(state_batch)
+
+                tanh_action = torch.tanh(action_batch)
+
+                new_log_prob = (
+                    dist.log_prob(action_batch).sum(dim=-1)
+                    - torch.log(
+                        1.0 - tanh_action.pow(2) + 1e-6
+                    ).sum(dim=-1)
+                )
+
+                ratio = torch.exp(new_log_prob - old_log_batch)
+
+                surrogate1 = ratio * adv_batch
+
+                surrogate2 = torch.clamp(
+                    ratio,
+                    1 - self.clip_eps,
+                    1 + self.clip_eps
+                ) * adv_batch
+
+                policy_loss = -torch.min(surrogate1, surrogate2).mean()
+
+                value_pred = self.critic(state_batch).squeeze(-1)
+
+                value_loss = 0.5 * nn.functional.mse_loss(
+                    value_pred,
+                    return_batch
+                )
+
+                entropy = dist.entropy().sum(dim=-1).mean()
+
+                loss = (
+                    policy_loss
+                    + value_loss
+                    - self.entropy_coef * entropy
+                )
+
+                self.optimizer.zero_grad()
+                loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(self.parameters(), 0.5)
+
+                self.optimizer.step()
+
+        self.rollout.clear()
+
+HYPERPARAMETER_RANGES = {
+    "lr": (1e-5, 1e-3),
+    "gamma": (0.95, 0.999),
+    "lam": (0.90, 0.99),
+    "clip_eps": (0.05, 0.40),
+    "entropy_coef_tx": (1e-5, 0.05),
+    "entropy_coef_obs": (1e-5, 0.05),
+}
+
+
+def action_to_hyperparameters(action, hyperparameter_names):
+    action = np.clip(np.asarray(action), -1.0, 1.0)
+
+    if len(action) != len(hyperparameter_names):
+        raise ValueError(f"Expected {len(hyperparameter_names)} actions, got {len(action)}.")
+
+    result = {}
+
+    for i, name in enumerate(hyperparameter_names):
+        low, high = HYPERPARAMETER_RANGES[name]
+        normalized = (action[i] + 1.0) / 2.0
+
+        if name in ("lr", "entropy_coef_tx", "entropy_coef_obs"):
+            value = 10 ** (
+                np.log10(low)
+                + normalized * (np.log10(high) - np.log10(low))
+            )
+        else:
+            value = low + normalized * (high - low)
+
+        result[name] = float(value)
+
+    return result
+    
+class MetaPPOAgent(CognitiveAgent):
+    def __init__(
+        self,
+        base_hyperparameters=None,
         seed=None,
         device="cpu",
         fftSize=1024,
-        bptt_chunk=20,
-        observationSize=300,
-        cpiLen=256, 
-        iterationsPerPulse=20,
-        observationCenterCount=3, 
-        startIndex=0,
-        binSize=10.24, 
-        horizon=1024,
-        startingFrequency=2400,
-        pulsesPerAction=1, 
-        fullObservation=False,
-        num_epochs=10,
-        batch_size=64
-    ):
-        super().__init__(fftSize=fftSize, cpiLen=cpiLen, iterationsPerPulse=iterationsPerPulse, 
-                        observationCenterCount=observationCenterCount, startIndex=startIndex, 
-                        binSize=binSize, startingFrequency=startingFrequency,
-                        pulsesPerAction=pulsesPerAction, fullObservation=fullObservation)
-
-        self.device = device
-        self.observationSize = observationSize
-        self.population_size = population_size
-        self.mutation_scale = mutation_scale
-        self.elite_fraction = elite_fraction
-        self.fresh_fraction = fresh_fraction
-
-        self.np_rng = np.random.default_rng(seed)
-        action_dim = 2 if fullObservation else 2 + observationCenterCount
-
-        self.population = []
-        if base_genome is None:
-            for _ in range(population_size):
-                individual = EvoPPOIndividual(random_genome(self.np_rng))
-                self.population.append(individual)
-
-            # Build only the initial policy
-            self.policy = RecurrentSpectrumPPO(
-                genome=self.population[0].genome,
-                fftSize=fftSize,
-                seed=seed,
-                device=device,
-                horizon=horizon,
-                bptt_chunk=bptt_chunk,
-                observationSize=observationSize,
-                spectrum_dim=26,
-                lstm_hidden=64,
-                action_dim=action_dim,
-                num_heads=3,
-                num_snapshots=iterationsPerPulse,
-                fullObservation=fullObservation,
-                num_epochs=num_epochs,
-                batch_size=batch_size
-            )
-        else:
-            base_individual = EvoPPOIndividual(base_genome)
-            self.policy = RecurrentSpectrumPPO(
-                genome=base_genome,
-                fftSize=fftSize,
-                seed=seed,
-                device=device,
-                horizon=horizon,
-                bptt_chunk=bptt_chunk,
-                observationSize=observationSize,
-                spectrum_dim=26,
-                lstm_hidden=64,
-                action_dim=action_dim,
-                num_heads=3,
-                num_snapshots=iterationsPerPulse,
-                fullObservation=fullObservation,
-                num_epochs=num_epochs,
-                batch_size=batch_size
-            )
-            
-            self.population.append(base_individual)
-
-            for _ in range(population_size-1):
-                mutated = copy.deepcopy(base_genome)
-                self._mutate_genome(mutated)
-                individual = EvoPPOIndividual(mutated)
-                self.population.append(individual)
-        
-        # All individuals in the initial generation start from identical weights.
-        self.generation_start_state = self._snapshot_policy()
-
-        # Preserve the best individual from the most recently completed
-        # generation for evaluation. This is not an all-time best.
-        self.latest_generation_best_genome = None
-        self.latest_generation_best_weights = None
-        self._pre_eval_state = None
-        self.eval_mode = False
-        self.current_index = 0
-        self.validation_mode = False
-        self.validation_index = None
-
-    def _snapshot_policy(self):
-        """Return an independent copy of the current policy weights."""
-        return {
-            key: value.detach().clone()
-            for key, value in self.policy.state_dict().items()
-        }
-
-    def has_pending_validation(self):
-        return self.is_generation_complete() and not self.validation_mode
-
-    def _load_validation_individual(self, index):
-        """
-        Load an individual's trained policy weights and genome
-        for frozen validation.
-        """
-        individual = self.population[index]
-
-        if individual.policy_state_dict is None:
-            raise RuntimeError(f"Individual {index} has no trained policy weights.")
-
-        self._restore_policy(
-            state_dict=individual.policy_state_dict,
-            genome=individual.genome
-        )
-
-        self.policy.setEvalMode()
-
-        # Clear any residual reward accumulation.
-        self.pulseRewards.clear()
-        self.actionRewards.clear()
-
-        print(f"Validating individual {index + 1}/{self.population_size}")
-
-    def _restore_policy(self, state_dict, genome=None):
-        """
-        Restore a common set of policy weights and reset individual-specific
-        training state before applying the next genome.
-        """
-        if state_dict is not None:
-            self.policy.load_state_dict(state_dict)
-
-        # Clear Adam momentum/variance estimates from the previous individual.
-        if hasattr(self.policy, "optimizer"):
-            self.policy.optimizer.state.clear()
-
-        # Apply the new genome, including its learning rate.
-        if genome is not None:
-            self.policy.set_genome(genome)
-
-        # Clear recurrent state and any incomplete rollout.
-        self.policy.reset()
-
-        # Explicitly clear rollout buffers, if present.
-        buffer_names = (
-            "states",
-            "raw_actions",
-            "values",
-            "prevActions",
-            "observationCenters",
-            "cpiIndices",
-            "rewards",
-            "dones",
-            "txDecisionFlags",
-            "tx_log_probs",
-            "obs_log_probs",
-            "hiddens",
-        )
-
-        for name in buffer_names:
-            buffer = getattr(self.policy, name, None)
-            if hasattr(buffer, "clear"):
-                buffer.clear()
-            
-    # Get current genome
-    def current_individual(self):
-        if self.validation_mode:
-            return self.population[self.validation_index]
-
-        return self.population[self.current_index]
-    
-    def selectAction(self, eval_mode, obs_only=False):
-        observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
-
-        txAction, self.currentObservationCenters = self.policy.selectAction(
-            lastPulseStates=self.lastPulseStates,
-            currentAction=self.currentAction,
-            currentObservationCenters=self.currentObservationCenters,
-            observationCenterPerSnapshot=observation_centers,
-            cpiIndex=self.cpiIndex,
-            eval_mode=(self.eval_mode or self.validation_mode or self.is_generation_complete()),
-            obs_only=obs_only
-        )
-        
-        if not txAction == None:
-            (center_val, bw_val) = txAction
-            self.currentAction = self.continuous_action_to_interval(center=center_val, bandwidth=bw_val, bandwidthMax=self.observationSize)
-
-    def record_reward(self, reward, done=False):
-        self.policy.record_reward(reward, done=done)
-
-    def beginValidation(self):
-        """
-        Begin validation of the completed population.
-        """
-        if not self.is_generation_complete():
-            raise RuntimeError("Cannot validate before all individuals finish training.")
-
-        if self.validation_mode:
-            raise RuntimeError("Validation is already in progress.")
-
-        self.validation_mode = True
-        self.validation_index = 0
-
-        # Clear previous fitness information.
-        for individual in self.population:
-            individual.fitness = 0.0
-            individual.reward_history.clear()
-
-        self._load_validation_individual(self.validation_index)
-
-    def endValidation(self):
-        """
-        Complete population validation and evolve to the next generation.
-        """
-        if not self.validation_mode:
-            raise RuntimeError("Validation is not currently active.")
-        if self.validation_index != self.population_size:
-            raise RuntimeError("Cannot evolve before every individual has been validated.")
-
-        fitnesses = [individual.fitness for individual in self.population]
-        self.validation_mode = False
-        self.validation_index = None
-
-        self.evolve()
-
-        return fitnesses
-
-    def finishValidationIndividual(self):
-        """
-        Finalize the current individual's validation fitness
-        and load the next individual.
-
-        Returns True when the entire population has been validated.
-        """
-        if not self.validation_mode:
-            raise RuntimeError("Cannot finish validation when validation is inactive.")
-
-        individual = self.current_individual()
-        fitness = individual.calculate_fitness()
-
-        print(f"Individual {self.validation_index + 1}/{self.population_size} | Fitness: {fitness:.6f}")
-
-        self.validation_index += 1
-
-        if self.validation_index >= self.population_size:
-            return True
-
-        self._load_validation_individual(self.validation_index)
-
-        return False
-
-    def storeReward(self, reward):
-        if self.validation_mode:
-            self.pulseRewards.append(reward)
-            if len(self.pulseRewards) == self.iterationsPerPulse:
-                self.actionRewards.append(sum(self.pulseRewards))
-                self.pulseRewards = []
-                if len(self.actionRewards) == self.pulsesPerAction:
-                    self.current_individual().record_reward(sum(self.actionRewards) / self.pulsesPerAction)
-                    self.actionRewards = []
-        else:
-            super().storeReward(reward)
-
-    def update(self):
-        observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
-        
-        self.policy.update(self.lastPulseStates, self.currentObservationCenters, 
-                           observation_centers, self.currentAction, self.fftSize, 
-                           self.cpiIndex)
-
-    def finish_individual(self):
-        if self.is_generation_complete():
-            return
-        individual = self.current_individual()
-
-        individual.policy_state_dict = self._snapshot_policy()
-
-        self.current_index += 1
-
-        print(f"[EVO-PPO] Finished individual {self.current_index}/{self.population_size}")
-
-        if self.is_generation_complete():
-            # All individuals are trained.
-            # Keep the final individual's policy active, but freeze it.
-            self.policy.setEvalMode()
-
-            print(
-                "[EVO-PPO] Population training complete. "
-                "Policy frozen pending validation and evolution."
-            )
-            return
-
-        # Otherwise, initialize the next individual from common
-        # generation-start weights and its own genome.
-        self._restore_policy(
-            state_dict=self.generation_start_state,
-            genome=self.current_individual().genome
-        )
-        self.policy.setTrainMode()
-
-    def storeAndUpdate(self, done=False):
-        if self.eval_mode:
-            return
-        if not (len(self.allRewards) > 0 
-                and len(self.actionRewards) == 0 
-                and len(self.pulseRewards) == 0):
-            return
-        # Only record one reward per stored policy decision.
-        if len(self.policy.rewards) >= len(self.policy.states):
-            return
-        
-        self.record_reward(reward=self.allRewards[-1], done=done)
-        if not self.is_generation_complete():
-            self.update()
-
-        actionCount = len(self.allActions)
-        if actionCount > 0 and actionCount % (self.cpiLen * 8) == 0:
-            self.finish_individual()
-    
-    def setEvalMode(self):
-        if self.latest_generation_best_weights is None:
-            raise RuntimeError("No completed generation is available for evaluation.")
-        if not self.eval_mode:
-            self._pre_eval_state = {
-                "policy_state": self._snapshot_policy(),
-                "optimizer_state": copy.deepcopy(
-                    self.policy.optimizer.state_dict()
-                ),
-                "genome": copy.deepcopy(self.policy.genome),
-            }
-        self.eval_mode = True
-        self._restore_policy(
-            state_dict=self.latest_generation_best_weights,
-            genome=self.latest_generation_best_genome
-        )
-        self.policy.setEvalMode()
-        print("Evaluating best individual from the latest completed generation.")
-
-    def setTrainMode(self):
-        self.eval_mode = False
-        if self._pre_eval_state is not None:
-            # Resume the candidate that was active before evaluation.
-            self.policy.load_state_dict(self._pre_eval_state["policy_state"])
-            self.policy.genome = copy.deepcopy(self._pre_eval_state["genome"])
-            self.policy.optimizer.load_state_dict(self._pre_eval_state["optimizer_state"])
-            self._pre_eval_state = None
-        elif not self.is_generation_complete():
-            self._restore_policy(
-                state_dict=self.generation_start_state,
-                genome=self.current_individual().genome
-            )
-        else:
-            raise RuntimeError(
-                "The current generation is complete. Evolve or restore "
-                "a training checkpoint before resuming training."
-            )
-        self.policy.setTrainMode()
-
-    def beginEpisode(self):
-        """
-        Start a new environment episode/recording segment.
-        The current individual and its learned weights are preserved.
-        """
-        if self.eval_mode or self.validation_mode:
-            self.policy.setEvalMode()
-        else:
-            self.policy.setTrainMode()
-        super().beginEpisode()
-        self.policy.beginEpisode()
-
-    def endEpisode(self):
-        """
-        End an environment episode/recording segment.
-        This does not finish the current GA individual. An individual may
-        span multiple training blocks.
-        """
-        self.policy.endEpisode()
-        super().endEpisode()
-
-    # Check if generation finished
-    def is_generation_complete(self):
-        return self.current_index >= self.population_size
-
-    def _snapshot_state_dict(self, state_dict):
-        return {
-            key: value.detach().clone()
-            for key, value in state_dict.items()
-        }
-
-    def evolve(self):
-        if not self.is_generation_complete():
-            raise RuntimeError("Cannot evolve before all individuals finish training.")
-        if self.validation_mode:
-            raise RuntimeError("Cannot evolve while population validation is active.")
-
-        # Rank individuals by validation fitness.
-        sorted_idx = np.argsort([individual.fitness for individual in self.population])
-
-        best_idx = sorted_idx[-1]
-        best_individual = self.population[best_idx]
-
-        if best_individual.policy_state_dict is None:
-            raise RuntimeError("Best individual has no saved policy weights.")
-
-        print("Best genome:", best_individual.genome)
-        print("Best fitness:", best_individual.fitness)
-
-        # Preserve validation-best individual.
-        self.latest_generation_best_genome = copy.deepcopy(best_individual.genome)
-        self.latest_generation_best_weights = self._snapshot_state_dict(best_individual.policy_state_dict)
-        next_generation_start_state = self._snapshot_state_dict(best_individual.policy_state_dict)
-
-        elite_count = max(1, int(self.population_size * self.elite_fraction))
-        fresh_count = int(self.population_size * self.fresh_fraction)
-
-        fresh_count = min(fresh_count, self.population_size - elite_count)
-
-        elite_indices = sorted_idx[-elite_count:]
-
-        elites = [copy.deepcopy(self.population[i]) for i in elite_indices]
-
-        new_population = []
-
-        # Elites
-        for elite in elites:
-            elite.reward_history.clear()
-            elite.fitness = 0.0
-            elite.policy_state_dict = None
-            new_population.append(elite)
-
-        # Mutated offspring
-        while len(new_population) < self.population_size - fresh_count:
-            parent = elites[self.np_rng.integers(len(elites))]
-
-            child = copy.deepcopy(parent)
-            self._mutate(child)
-
-            child.reward_history.clear()
-            child.fitness = 0.0
-            child.policy_state_dict = None
-
-            new_population.append(child)
-
-        # Fresh genomes
-        for _ in range(fresh_count):
-            new_population.append(EvoPPOIndividual(random_genome(self.np_rng)))
-
-        self.population = new_population
-        self.current_index = 0
-
-        self.generation_start_state = next_generation_start_state
-
-        self.eval_mode = False
-        self._restore_policy(
-            state_dict=self.generation_start_state,
-            genome=self.population[0].genome
-        )
-        self.policy.setTrainMode()
-
-        print("New generation initialized.")
-
-    # Mutation
-    def _mutate(self, individual):
-        self._mutate_genome(individual.genome)
-        return individual
-    
-    def _mutate_genome(self, genome):
-        s = self.mutation_scale
-
-        # Learning rate: multiplicative mutation is appropriate
-        genome["lr"] *= self.np_rng.uniform(1 - 2*s, 1 + 2*s)
-        genome["lr"] = float(np.clip(genome["lr"], 1e-5, 1e-3))
-
-        # Discount factor
-        genome["gamma"] = float(np.clip(
-            genome["gamma"] + self.np_rng.normal(0, s * 0.05), 0.95, 0.999
-        ))
-
-        # GAE lambda
-        genome["lam"] = float(np.clip(
-            genome["lam"] + self.np_rng.normal(0, s * 0.05), 0.90, 0.99
-        ))
-
-        # PPO clipping threshold
-        genome["clip_eps"] = float(np.clip(
-            genome["clip_eps"] + self.np_rng.normal(0, s * 0.05), 0.05, 0.40
-        ))
-
-        # TX entropy coefficient: multiplicative mutation
-        genome["entropy_coef_tx"] *= np.exp(self.np_rng.normal(0, s))
-        genome["entropy_coef_tx"] = float(np.clip(genome["entropy_coef_tx"], 1e-5, 0.05))
-
-        # Observation entropy coefficient
-        genome["entropy_coef_obs"] *= np.exp(self.np_rng.normal(0, s))
-        genome["entropy_coef_obs"] = float(np.clip(
-            genome["entropy_coef_obs"],
-            1e-5,
-            0.05
-        ))
-
-    def genome_distance(self, g1, g2):
-        g1 = g1.genome
-        g2 = g2.genome
-
-        ranges = {
-            "lr": (1e-5, 1e-3),
-            "gamma": (0.95, 0.999),
-            "lam": (0.90, 0.99),
-            "clip_eps": (0.05, 0.40),
-            "entropy_coef_tx": (1e-5, 0.05),
-            "entropy_coef_obs": (1e-5, 0.05),
-        }
-
-        distances = []
-
-        for key, (low, high) in ranges.items():
-            if key == "lr" or key.startswith("entropy_coef"):
-                a = np.log10(max(g1[key], 1e-12))
-                b = np.log10(max(g2[key], 1e-12))
-                lo = np.log10(low)
-                hi = np.log10(high)
-            else:
-                a, b = g1[key], g2[key]
-                lo, hi = low, high
-
-            distances.append(((a - b) / (hi - lo)) ** 2)
-
-        return float(np.sqrt(np.mean(distances)))
-
-    def save(self, path):
-
-        checkpoint = {
-            # policy
-            "policy_checkpoint": self.policy.get_checkpoint(),
-
-            # evolutionary state
-            "population": copy.deepcopy(self.population),
-            "current_index": self.current_index,
-
-            # config
-            "population_size": self.population_size,
-            "mutation_scale": self.mutation_scale,
-            "elite_fraction": self.elite_fraction,
-            "fresh_fraction": self.fresh_fraction,
-
-            # RNG
-            "numpy_rng_state": self.np_rng.bit_generator.state,
-            "generation_start_state": self._snapshot_state_dict(self.generation_start_state),
-
-            "latest_generation_best_genome": copy.deepcopy(self.latest_generation_best_genome),
-            "latest_generation_best_weights": (
-                None if self.latest_generation_best_weights is None
-                else self._snapshot_state_dict(
-                    self.latest_generation_best_weights
-                )
-            ),
-        }
-
-        torch.save(checkpoint, path)
-
-    def load(self, path, map_location=None):
-        checkpoint = torch.load(
-            path,
-            map_location=map_location,
-            weights_only=False
-        )
-
-        # restore evolution state
-        self.population = checkpoint["population"]
-
-        self.current_index = checkpoint["current_index"]
-
-        # restore RNG
-        self.np_rng.bit_generator.state = checkpoint["numpy_rng_state"]
-
-        # restore current genome
-        current_genome = self.population[self.current_index].genome
-
-        self.policy.set_genome(current_genome)
-
-        # restore network
-        self.policy.load_checkpoint(checkpoint["policy_checkpoint"], map_location=map_location)
-
-        self.generation_start_state = checkpoint["generation_start_state"]
-        self.latest_generation_best_genome = checkpoint.get("latest_generation_best_genome")
-        self.latest_generation_best_weights = checkpoint.get("latest_generation_best_weights")
-    
-def random_genome(np_rng):
-    return {
-        # Optimizer
-        "lr": 10 ** np_rng.uniform(-5, -3.5),
-
-        # GAE
-        "gamma": np_rng.uniform(0.95, 0.999),
-        "lam": np_rng.uniform(0.90, 0.99),
-
-        # PPO
-        "clip_eps": np_rng.uniform(0.10, 0.30),
-
-        # Separate entropy regularization
-        "entropy_coef_tx": 10 ** np_rng.uniform(-4, -2),
-        "entropy_coef_obs": 10 ** np_rng.uniform(-4, -2),
-    }
-    
-
-class AblatedEvoPPOAgent(CognitiveAgent):
-    """
-    Ablated EvoPPO agent:
-    Uses the same recurrent PPO policy as EvoPPOAgent, but without
-    genetic algorithm optimization. Hyperparameters remain fixed.
-    """
-
-    def __init__(
-        self,
-        currentAction=None,
-        fftSize=1024,
-        bptt_chunk=20,
+        bptt_chunk=16,
         observationSize=300,
         cpiLen=256,
         iterationsPerPulse=20,
         observationCenterCount=3,
-        device="cpu",
-        genome=None,
-        seed=0,
         startIndex=0,
         binSize=10.24,
         horizon=1024,
@@ -2065,10 +1750,13 @@ class AblatedEvoPPOAgent(CognitiveAgent):
         pulsesPerAction=1,
         fullObservation=False,
         num_epochs=10,
-        batch_size=64
+        batch_size=64,
+        meta_interval_updates = 2,
+        meta_interval_actions=2048,
+        meta_batch_size=32
     ):
+
         super().__init__(
-            currentAction=currentAction,
             fftSize=fftSize,
             cpiLen=cpiLen,
             iterationsPerPulse=iterationsPerPulse,
@@ -2082,25 +1770,48 @@ class AblatedEvoPPOAgent(CognitiveAgent):
 
         self.device = device
         self.observationSize = observationSize
-        self.eval_mode = False
+        self.seed = seed
 
-        self.np_rng = np.random.default_rng(seed)
+        self.meta_interval_actions = meta_interval_actions
 
-        # target_rollout_len = max(int(32 / self.pulsesPerAction), 1)
-        # rollout_len = max(bptt_chunk, int(np.ceil(target_rollout_len / bptt_chunk)) * bptt_chunk)
+        self.hyperparameter_names = [
+            "lr",
+            "gamma",
+            "lam",
+            "clip_eps",
+            "entropy_coef_tx",
+        ]
+
+        if not self.fullObservation:
+            self.hyperparameter_names.append("entropy_coef_obs")
+
+        self.meta_state_dim = (
+            (7 if fullObservation else 8)
+            + len(self.hyperparameter_names)
+        )
+        self.meta_action_dim = len(self.hyperparameter_names)
+
+        if base_hyperparameters is None:
+            base_hyperparameters = {
+                "lr": 1.25e-4,
+                "gamma": 0.9617,
+                "lam": 0.9166,
+                "clip_eps": 0.28,
+                "entropy_coef_tx": 0.02978,
+                "entropy_coef_obs": 0.001
+            }
+
+        self.current_hyperparameters = copy.deepcopy(base_hyperparameters)
 
         action_dim = (
             2 if fullObservation
             else 2 + observationCenterCount
         )
 
-        if genome is None:
-            genome = random_genome(self.np_rng)
-
-        self.genome = copy.deepcopy(genome)
-
+        # Inner spectrum-sharing PPO.
         self.policy = RecurrentSpectrumPPO(
-            genome=self.genome,
+            hyperparameters=self.current_hyperparameters,
+            fftSize=fftSize,
             seed=seed,
             device=device,
             horizon=horizon,
@@ -2116,101 +1827,688 @@ class AblatedEvoPPOAgent(CognitiveAgent):
             batch_size=batch_size
         )
 
-    def selectAction(self, eval_mode=False, obs_only=False):
+        self.base_hyperparameters = copy.deepcopy(base_hyperparameters)
+        self.current_hyperparameters = copy.deepcopy(base_hyperparameters)
 
-        observation_centers = (
-            None
-            if self.fullObservation
-            else self.getObservationCenters(len(self.lastPulseStates))
+        self.policy.set_hyperparameters(self.base_hyperparameters)
+
+        self.previous_validation_reward = None
+        self._validation_reward_start = None
+        self._validation_active = False
+        self._validation_pending = False
+
+        # Outer hyperparameter PPO.
+        self.meta_policy = HyperparameterPPO(
+            base_hyperparameters=base_hyperparameters,
+            hyperparameter_names=self.hyperparameter_names,
+            state_dim=self.meta_state_dim,
+            hidden_dim=64,
+            lr=3e-4,
+            gamma=0.99,
+            lam=0.95,
+            clip_eps=0.2,
+            entropy_coef=0.01,
+            num_epochs=10,
+            batch_size=meta_batch_size,
+            initial_std=0.2,
+            device=device,
+            seed=None if seed is None else seed + 1
         )
 
-        txAction, self.currentObservationCenters = self.policy.selectAction(
-            lastPulseStates=self.lastPulseStates,
-            currentAction=self.currentAction,
-            currentObservationCenters=self.currentObservationCenters,
-            observationCenterPerSnapshot=observation_centers,
-            cpiIndex=self.cpiIndex,
-            eval_mode=(self.eval_mode or self.validation_mode or self.is_generation_complete()),
-            obs_only=obs_only
+        self.meta_policy_frozen = False
+
+        self.eval_mode = False
+        self.meta_step = 0
+
+        # Meta-controller transition state.
+        self.pending_meta_state = None
+        self.pending_meta_action = None
+        self.pending_meta_raw_action = None
+        self.pending_meta_log_prob = None
+        self.pending_meta_value = None
+
+        # Recent training statistics.
+        self.reward_history = []
+
+        self.previous_validation_reward = None
+        self.current_validation_reward = None
+
+        self.max_reward_history = 100
+        self.total_training_actions = 0
+
+        self.meta_diagnostics = []
+
+        self.latest_meta_reward = 0.0
+
+        self._validation_pending = False
+        self._validation_active = False
+        self.inner_updates_since_meta = 0
+        self.meta_interval_updates = meta_interval_updates
+
+        self.hyperparameter_ranges = {
+            name: HYPERPARAMETER_RANGES[name]
+            for name in self.hyperparameter_names
+        }
+
+    def _get_diag_mean(self, name):
+        values = self.policy._update_diag.get(name, [])
+
+        if not values:
+            return 0.0
+
+        tensors = [
+            torch.as_tensor(v, dtype=torch.float32).reshape(-1)
+            for v in values
+        ]
+
+        return float(torch.cat(tensors).mean().item())
+
+    # Inner PPO interfaces
+    def selectAction(self, eval_mode=False, obs_only=False):
+        observation_centers = (
+            None if self.fullObservation
+            else self.getObservationCenters(
+                len(self.lastPulseStates)
+            )
+        )
+
+        txAction, self.currentObservationCenters = (
+            self.policy.selectAction(
+                lastPulseStates=self.lastPulseStates,
+                currentAction=self.currentAction,
+                currentObservationCenters=self.currentObservationCenters,
+                observationCenterPerSnapshot=observation_centers,
+                cpiIndex=self.cpiIndex,
+                eval_mode=(self.eval_mode or eval_mode),
+                obs_only=obs_only
+            )
         )
 
         if txAction is not None:
             center_val, bw_val = txAction
 
-            self.currentAction = self.continuous_action_to_interval(
-                center=center_val,
-                bandwidth=bw_val,
-                bandwidthMax=self.observationSize
+            self.currentAction = (
+                self.continuous_action_to_interval(
+                    center=center_val,
+                    bandwidth=bw_val,
+                    bandwidthMax=self.observationSize
+                )
             )
 
-    def update(self):
-        if not (self.eval_mode or self.validation_mode):
-            observation_centers = None if self.fullObservation else self.getObservationCenters(len(self.lastPulseStates))
-        
-            self.policy.update(self.lastPulseStates, self.currentObservationCenters, observation_centers, self.currentAction, self.fftSize, self.cpiIndex)
-
-
-    def storeAndUpdate(self, done=False):
-        if self.eval_mode:
-            return
-        if not (len(self.allRewards) > 0 
-                and len(self.actionRewards) == 0 
-                and len(self.pulseRewards) == 0):
-            return
-        # Only record one reward per stored policy decision.
-        if len(self.policy.rewards) >= len(self.policy.states):
-            return
-        
-        self.record_reward(reward=self.allRewards[-1], done=done)
-        self.update()
-
-    
     def record_reward(self, reward, done=False):
         self.policy.record_reward(reward, done=done)
+        if not self.eval_mode:
+            self.reward_history.append(float(reward))
 
-    def setEvalMode(self):
-        self.eval_mode = True
-        self.policy.setEvalMode()
+            if len(self.reward_history) > self.max_reward_history:
+                self.reward_history.pop(0)
 
-    def setTrainMode(self):
-        self.eval_mode = False
-        self.policy.setTrainMode()
+    def update(self):
+        observation_centers = (
+            None if self.fullObservation
+            else self.getObservationCenters(len(self.lastPulseStates))
+        )
+
+        updated = self.policy.update(
+            self.lastPulseStates,
+            self.currentObservationCenters,
+            observation_centers,
+            self.currentAction,
+            self.fftSize,
+            self.cpiIndex
+        )
+
+        if updated:
+            self.inner_updates_since_meta += 1
+
+            if self.inner_updates_since_meta >= self.meta_interval_updates:
+                self._validation_pending = True
+
+    def has_pending_validation(self):
+        return self._validation_pending and not self._validation_active
+
+    def beginValidation(self):
+        if not self._validation_pending:
+            raise RuntimeError("Validation was not requested.")
+
+        self._validation_pending = False
+        self._validation_active = True
+        self._validation_reward_start = len(self.allRewards)
+
+        self.setEvalMode()
+
+    def finishValidationIndividual(self):
+        """MetaPPO has no population of individuals; validation is complete."""
+        return True
+
+    def endValidation(self):
+        if not self._validation_active:
+            raise RuntimeError("No validation is active.")
+
+        validation_rewards = np.asarray(
+            self.allRewards[self._validation_reward_start:],
+            dtype=np.float32
+        )
+
+        if len(validation_rewards) == 0:
+            raise RuntimeError(
+                "No validation rewards collected. Check that the environment "
+                "calls CognitiveAgent.storeReward() during validation."
+            )
+
+        validation_reward = float(validation_rewards.mean())
+
+        self._validation_active = False
+        self.inner_updates_since_meta = 0
+
+        self.setTrainMode()
+
+        next_state = self.get_meta_state()
+
+        if self.previous_validation_reward is None:
+            # First block used base_hyperparameters.
+            # Establish the baseline; there is no meta transition yet.
+            self.previous_validation_reward = validation_reward
+
+            print(
+                f"[META-PPO] Initial validation baseline: "
+                f"{validation_reward:.6f}"
+            )
+        else:
+            # Complete the transition for the hyperparameters used
+            # during the training block that just finished.
+            self.finish_meta_step(
+                validation_reward=validation_reward,
+                next_state=next_state
+            )
+
+        # Select hyperparameters for the NEXT training block.
+        self.select_hyperparameters()
+
+        return validation_reward
+
+    def _calculate_validation_metrics(self):
+        validation_rewards = np.asarray(
+            self.allRewards[self._validation_reward_start:],
+            dtype=np.float32
+        )
+
+        if len(validation_rewards) == 0:
+            raise RuntimeError("No validation rewards were recorded.")
+
+        # Mean reward per completed action.
+        mean_reward = float(validation_rewards.mean())
+        reward_std = float(validation_rewards.std())
+
+
+        return {
+            "mean_reward": mean_reward,
+            "reward_std": reward_std,
+            "validation_steps": len(validation_rewards),
+        }
+
+    # Meta-observation construction
+    def get_meta_state(self):
+        recent_rewards = self.reward_history[-self.max_reward_history:]
+
+        if recent_rewards:
+            reward_mean = float(np.mean(recent_rewards))
+            reward_std = float(np.std(recent_rewards))
+
+            reward_trend = (
+                float(np.mean(recent_rewards[-10:]))
+                - float(np.mean(recent_rewards[-20:-10]))
+                if len(recent_rewards) >= 20 else 0.0
+            )
+        else:
+            reward_mean = 0.0
+            reward_std = 0.0
+            reward_trend = 0.0
+
+        state = [
+            reward_mean,
+            reward_trend,
+            reward_std,
+            self._get_diag_mean("tx_entropy"),
+        ]
+
+        current_config = self.meta_policy._hyperparameters_to_action(
+            self.current_hyperparameters
+        )
+
+        state.extend(current_config.tolist())
+
+        if not self.fullObservation:
+            state.append(self._get_diag_mean("obs_entropy"))
+
+        state.extend([
+            self._get_diag_mean("value_loss"),
+            self._get_diag_mean("tx_kl"),
+            self._get_diag_mean("grad_norm"),
+        ])
+
+        return np.asarray(state, dtype=np.float32)
+
+    # Outer PPO action
+    def select_hyperparameters(self):
+        state = self.get_meta_state()
+
+        action, raw_action, log_prob, value = self.meta_policy.select_action(state)
+
+        hyperparameters = action_to_hyperparameters(
+            action,
+            self.hyperparameter_names
+        )
+
+        self.policy.set_hyperparameters(hyperparameters)
+        self.current_hyperparameters = copy.deepcopy(hyperparameters)
+
+        self.pending_meta_state = state.copy()
+        self.pending_meta_action = action.copy()
+        self.pending_meta_raw_action = raw_action.detach().clone()
+        self.pending_meta_log_prob = log_prob.detach().clone()
+        self.pending_meta_value = value.detach().clone()
+
+        return hyperparameters
+
+    # Outer PPO reward and transition
+    def finish_meta_step(
+        self,
+        validation_reward,
+        next_state=None,
+        done=False
+    ):
+        if self.pending_meta_state is None:
+            raise RuntimeError("No pending meta-action exists.")
+
+        validation_reward = float(validation_reward)
+
+        if self.previous_validation_reward is None:
+            raise RuntimeError("Cannot train the meta-policy without a previous validation baseline.")
+
+        improvement = (validation_reward - self.previous_validation_reward)
+
+        meta_reward = float(np.tanh(improvement))
+
+        if next_state is None:
+            next_state = self.get_meta_state()
+
+        
+        if not self.meta_policy_frozen:
+            self.meta_policy.store_transition(
+                state=self.pending_meta_state,
+                raw_action=self.pending_meta_raw_action,
+                log_prob=self.pending_meta_log_prob,
+                value=self.pending_meta_value,
+                reward=meta_reward,
+                done=done,
+                next_state=next_state
+            )
+
+
+        self.previous_validation_reward = validation_reward
+        self.current_validation_reward = validation_reward
+        self.latest_meta_reward = meta_reward
+
+        print(
+            f"[META-PPO] Validation reward: {validation_reward:.6f} | "
+            f"Improvement: {improvement:+.6f} | "
+            f"Meta reward: {meta_reward:+.6f}"
+        )
+
+        self.pending_meta_state = None
+        self.pending_meta_action = None
+        self.pending_meta_raw_action = None
+        self.pending_meta_log_prob = None
+        self.pending_meta_value = None
+
+        if (
+            not self.meta_policy_frozen
+            and len(self.meta_policy.rollout) >= self.meta_policy.batch_size
+        ):
+            self.meta_policy.update()
+
+        return meta_reward
+
+    # Training control
+    def storeAndUpdate(self, done=False):
+
+        if self.eval_mode:
+            return
+
+        if not (
+            len(self.allRewards) > 0
+            and len(self.actionRewards) == 0
+            and len(self.pulseRewards) == 0
+        ):
+            return
+
+        if len(self.policy.rewards) >= len(self.policy.states):
+            return
+
+        self.record_reward(
+            reward=self.allRewards[-1],
+            done=done
+        )
+
+        self.update()
+
+        self.total_training_actions += 1
 
     def beginEpisode(self):
+
+        if self.eval_mode:
+            self.policy.setEvalMode()
+        else:
+            self.policy.setTrainMode()
+
         super().beginEpisode()
         self.policy.beginEpisode()
 
     def endEpisode(self):
-        self.policy.endEpisode()
 
-    def save(self, path):
+        self.policy.endEpisode()
+        super().endEpisode()
+
+    def setEvalMode(self):
+
+        self.eval_mode = True
+        self.policy.setEvalMode()
+
+    def setTrainMode(self):
+
+        self.eval_mode = False
+        self.policy.setTrainMode()
+
+    # Checkpointing
+    def save(self, path, save_outer_policy_only=False):
+        if save_outer_policy_only:
+            self.save_outer_policy(path, include_optimizer=False)
+            return
+
         checkpoint = {
             "policy_checkpoint": self.policy.get_checkpoint(),
-            "genome": copy.deepcopy(self.genome),
-            "numpy_rng_state": self.np_rng.bit_generator.state,
-            "eval_mode": self.eval_mode,
+
+            "meta_policy_state_dict": self.meta_policy.state_dict(),
+            "meta_optimizer_state_dict": self.meta_policy.optimizer.state_dict(),
+
+            "meta_rollout": copy.deepcopy(
+                self.meta_policy.rollout
+            ),
+
+            "current_hyperparameters": copy.deepcopy(
+                self.current_hyperparameters
+            ),
+
+            "meta_step": self.meta_step,
+            "total_training_actions": self.total_training_actions,
+
+            "reward_history": self.reward_history,
+
+            "previous_validation_reward": self.previous_validation_reward,
+            "current_validation_reward": self.current_validation_reward,
+
+            "torch_rng_state": self.meta_policy.rng.get_state(),
+
+            "pending_meta_state": self.pending_meta_state,
+            "pending_meta_action": self.pending_meta_action,
+            "pending_meta_raw_action": self.pending_meta_raw_action,
+            "pending_meta_log_prob": self.pending_meta_log_prob,
+            "pending_meta_value": self.pending_meta_value,
         }
 
         torch.save(checkpoint, path)
 
-    def load(self, path, map_location=None):
+    def load(self, path, map_location=None, load_outer_policy_only=False):
+        if load_outer_policy_only:
+            self.load_outer_policy(path, map_location=map_location, load_optimizer=False, freeze=True)
+            return
         checkpoint = torch.load(
             path,
             map_location=map_location,
             weights_only=False
         )
 
-        self.genome = copy.deepcopy(checkpoint["genome"])
-
-        self.policy.set_genome(self.genome)
-
         self.policy.load_checkpoint(
             checkpoint["policy_checkpoint"],
             map_location=map_location
         )
 
-        self.np_rng.bit_generator.state = checkpoint[
-            "numpy_rng_state"
+        self.meta_policy.load_state_dict(
+            checkpoint["meta_policy_state_dict"]
+        )
+
+        self.meta_policy.optimizer.load_state_dict(
+            checkpoint["meta_optimizer_state_dict"]
+        )
+
+        self.meta_policy.rollout = checkpoint.get(
+            "meta_rollout", []
+        )
+
+        self.current_hyperparameters = checkpoint[
+            "current_hyperparameters"
         ]
 
-        self.eval_mode = checkpoint.get("eval_mode", False)
+        self.meta_step = checkpoint["meta_step"]
+        self.total_training_actions = checkpoint[
+            "total_training_actions"
+        ]
+
+        self.reward_history = checkpoint["reward_history"]
+
+        self.previous_validation_reward = checkpoint[
+            "previous_validation_reward"
+        ]
+
+        self.current_validation_reward = checkpoint[
+            "current_validation_reward"
+        ]
+
+        self.meta_policy.rng.set_state(checkpoint["torch_rng_state"])
+
+        self.pending_meta_state = checkpoint.get("pending_meta_state")
+        self.pending_meta_action = checkpoint.get("pending_meta_action")
+        self.pending_meta_raw_action = checkpoint.get("pending_meta_raw_action")
+        self.pending_meta_log_prob = checkpoint.get("pending_meta_log_prob")
+        self.pending_meta_value = checkpoint.get("pending_meta_value")
+
+    
+    # Outer Meta-PPO checkpointing (excludes inner PPO entirely)
+    def save_outer_policy(self, path, include_optimizer=False):
+        """
+        Save only the outer hyperparameter policy.
+
+        The inner RecurrentSpectrumPPO policy, its weights, optimizer,
+        recurrent state, and rollout are deliberately excluded.
+
+        Args:
+            path: Destination checkpoint path.
+            include_optimizer: If True, also save the outer optimizer,
+                               RNG state, and pending meta rollout.
+                               Use this when resuming outer-policy training.
+        """
+
+        checkpoint = {
+            "checkpoint_type": "meta_ppo_outer_policy",
+            "checkpoint_version": 1,
+
+            # Outer actor, critic, and action standard deviations.
+            "meta_policy_state_dict": self.meta_policy.state_dict(),
+
+            # Architecture and action-space compatibility.
+            "hyperparameter_names": list(self.hyperparameter_names),
+            "meta_state_dim": self.meta_state_dim,
+            "meta_action_dim": self.meta_action_dim,
+            "full_observation": self.fullObservation,
+
+            "hyperparameter_ranges": copy.deepcopy(
+                self.hyperparameter_ranges
+            ),
+
+            # Useful for recording the training configuration.
+            "base_hyperparameters": copy.deepcopy(
+                self.base_hyperparameters
+            ),
+
+            "meta_training_config": {
+                "gamma": self.meta_policy.gamma,
+                "lam": self.meta_policy.lam,
+                "clip_eps": self.meta_policy.clip_eps,
+                "entropy_coef": self.meta_policy.entropy_coef,
+                "num_epochs": self.meta_policy.num_epochs,
+                "batch_size": self.meta_policy.batch_size,
+            },
+
+            "include_optimizer": bool(include_optimizer),
+        }
+
+        if include_optimizer:
+            checkpoint.update({
+                "meta_optimizer_state_dict":
+                    self.meta_policy.optimizer.state_dict(),
+
+                "meta_rng_state":
+                    self.meta_policy.rng.get_state(),
+
+                "meta_rollout": copy.deepcopy(
+                    self.meta_policy.rollout
+                ),
+
+                "meta_step": self.meta_step,
+            })
+
+        torch.save(checkpoint, path)
+
+        print(
+            f"[META-PPO] Saved outer policy to: {path} "
+            f"(optimizer included: {include_optimizer})"
+        )
+
+    def load_outer_policy(
+        self,
+        path,
+        map_location=None,
+        load_optimizer=False,
+        freeze=True
+    ):
+        """
+        Load only the outer hyperparameter policy.
+
+        The existing inner RecurrentSpectrumPPO policy is NOT loaded,
+        replaced, or modified.
+
+        Args:
+            path: Source checkpoint path.
+            map_location: Device used to load checkpoint tensors.
+            load_optimizer: Restore outer optimizer, RNG, and rollout
+                            if they were included in the checkpoint.
+            freeze: Prevent further outer PPO optimization after loading.
+                    The outer policy can still select hyperparameters.
+        """
+
+        if map_location is None:
+            map_location = self.device
+
+        checkpoint = torch.load(
+            path,
+            map_location=map_location,
+            weights_only=False
+        )
+
+        if checkpoint.get("checkpoint_type") != "meta_ppo_outer_policy":
+            raise ValueError(
+                "Invalid checkpoint. Expected an outer Meta-PPO checkpoint."
+            )
+
+        # Verify that the receiving agent has a compatible architecture.
+        if checkpoint["hyperparameter_names"] != self.hyperparameter_names:
+            raise ValueError(
+                "Hyperparameter mismatch between checkpoint and current agent. "
+                f"Checkpoint: {checkpoint['hyperparameter_names']}, "
+                f"Current: {self.hyperparameter_names}"
+            )
+
+        if checkpoint["meta_state_dim"] != self.meta_state_dim:
+            raise ValueError(
+                "Meta-state dimension mismatch. "
+                f"Checkpoint: {checkpoint['meta_state_dim']}, "
+                f"Current: {self.meta_state_dim}"
+            )
+
+        if checkpoint["meta_action_dim"] != self.meta_action_dim:
+            raise ValueError(
+                "Meta-action dimension mismatch. "
+                f"Checkpoint: {checkpoint['meta_action_dim']}, "
+                f"Current: {self.meta_action_dim}"
+            )
+
+        if checkpoint["full_observation"] != self.fullObservation:
+            raise ValueError(
+                "Observation mode does not match the saved outer policy."
+            )
+
+        if checkpoint["hyperparameter_ranges"] != self.hyperparameter_ranges:
+            raise ValueError(
+                "Hyperparameter ranges do not match the saved outer policy."
+            )
+
+        # Load ONLY the outer policy weights.
+        self.meta_policy.load_state_dict(
+            checkpoint["meta_policy_state_dict"]
+        )
+
+        if load_optimizer:
+            if not checkpoint.get("include_optimizer", False):
+                raise ValueError(
+                    "This checkpoint does not contain outer optimizer state."
+                )
+
+            self.meta_policy.optimizer.load_state_dict(
+                checkpoint["meta_optimizer_state_dict"]
+            )
+
+            self.meta_policy.rng.set_state(
+                checkpoint["meta_rng_state"]
+            )
+
+            self.meta_policy.rollout = copy.deepcopy(
+                checkpoint.get("meta_rollout", [])
+            )
+
+            self.meta_step = checkpoint.get("meta_step", 0)
+
+        else:
+            # Start with a clean outer rollout when using pretrained weights.
+            self.meta_policy.rollout.clear()
+
+        # The inner PPO remains freshly initialized.
+        # Restore its starting hyperparameters rather than any
+        # configuration that may have been used during pretraining.
+        self.current_hyperparameters = copy.deepcopy(
+            self.base_hyperparameters
+        )
+
+        self.policy.set_hyperparameters(
+            self.base_hyperparameters
+        )
+
+        # Reset meta-controller transition state.
+        self.pending_meta_state = None
+        self.pending_meta_action = None
+        self.pending_meta_raw_action = None
+        self.pending_meta_log_prob = None
+        self.pending_meta_value = None
+
+        self.previous_validation_reward = None
+        self.current_validation_reward = None
+        self.latest_meta_reward = 0.0
+
+        self.meta_policy_frozen = bool(freeze)
+
+        print(
+            f"[META-PPO] Loaded outer policy from: {path}\n"
+            f"    Inner policy: freshly initialized\n"
+            f"    Outer policy frozen: {self.meta_policy_frozen}\n"
+            f"    Optimizer restored: {load_optimizer}"
+        )

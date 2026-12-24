@@ -31,6 +31,7 @@ def parse_args():
     general.add_argument("--checkpoint-dir", type=str)
     general.add_argument("--load-checkpoints", action=argparse.BooleanOptionalAction, default=None)
     general.add_argument("--auto-save-latest", action=argparse.BooleanOptionalAction, default=None)
+    general.add_argument("--save-load-outer-policy-only", action=argparse.BooleanOptionalAction, default=None)
 
     general.add_argument("--output-file", type=str)
     general.add_argument("--data-choice", type=str, choices=["245", "u245", "264", "u264"])
@@ -60,7 +61,7 @@ def parse_args():
     agents.add_argument("--ppo", type=int)
     agents.add_argument("--ddrqn", type=int)
     agents.add_argument("--evo-ppo", type=int)
-    agents.add_argument("--ablated-evo-ppo", type=int)
+    agents.add_argument("--meta-ppo", type=int)
     agents.add_argument("--mappo", type=int)
 
     # PPO
@@ -187,7 +188,7 @@ def apply_overrides(args):
         "ppo": (None, "ppo"),
         "ddrqn": (None, "ddrqn"),
         "evo_ppo": (None, "evo_ppo"),
-        "ablated_evo_ppo": (None, "ablated_evo_ppo"),
+        "meta_ppo": (None, "meta_ppo"),
         "mappo": (None, "mappo"),
     }
 

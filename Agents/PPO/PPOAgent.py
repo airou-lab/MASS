@@ -228,7 +228,7 @@ class PPOAgent(CognitiveAgent):
         lr_decay_steps=2000,
         lr_min=1e-5,
         batch_size=16,
-        bptt_chunk = 32,
+        bptt_chunk = 16,
         num_epochs=10,
         entropy_coef=0.02978,
         entropy_decay=0.995,
@@ -538,10 +538,7 @@ class PPOAgent(CognitiveAgent):
                 f"std={obs_lp['std']:.4f}"
             )
 
-        # ------------------------------------------------
         # Optimizer state
-        # ------------------------------------------------
-
         lr = self.optimizer.param_groups[0]["lr"]
 
         print(
@@ -593,9 +590,7 @@ class PPOAgent(CognitiveAgent):
 
     def _flush_update_diagnostics(self):
         print("\n" + "=" * 90)
-        print(
-            f"PPO diagnostics @ {self.action_count:,} actions"
-        )
+        print(f"PPO diagnostics @ {self.action_count:,} actions")
         print("=" * 90)
 
         def line(label, name, fmt=".5f"):
@@ -1559,7 +1554,9 @@ class PPOAgent(CognitiveAgent):
         self.episode_active = False
         self.episode_count += 1
 
-    def save(self, path):
+    def save(self, path, save_outer_policy_only=False):
+        if save_outer_policy_only:
+            return
         checkpoint = {
             "policy_state_dict": self.policy.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -1579,8 +1576,9 @@ class PPOAgent(CognitiveAgent):
 
         torch.save(checkpoint, path)
 
-    def load(self, path, map_location="cpu"):
-
+    def load(self, path, map_location="cpu", load_outer_policy_only=False):
+        if load_outer_policy_only:
+            return
         checkpoint = torch.load(path, map_location=map_location)
 
         # Restore model + optimizer

@@ -8,9 +8,10 @@ DEVICE = "cpu" # "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 42069
 
 CHECKPOINT_DIR = "Agents/Checkpoints"
-LOAD_CHECKPOINTS = False
+LOAD_CHECKPOINTS = True
 
-AUTO_SAVE_LATEST = True
+AUTO_SAVE_LATEST = False
+SAVE_LOAD_OUTER_POLICY_ONLY = True
 
 OUTPUT_DIR = "./Output/"
 
@@ -19,7 +20,8 @@ DATA_CHOICE = "245"
 # DATA_CHOICE = "264"
 # DATA_CHOICE = "u264"
 # DATA
-DATA_CHOICES = ["sim_500k", "sim_1M", "245", "u245", "264", "u264"]
+DATA_CHOICES = ["sim_empty_10M", "sim_1_2_3_10M", "sim_3_4_5_10M"]
+DATA_CHOICES = ["sim_500k"]#, "sim_1M", "245", "u245", "264", "u264"]
 
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
@@ -44,7 +46,10 @@ SPECTRUM_FILES = {
     "u264": "./Data/union_spectrum_264ghz.dat",
     "sim_500k": "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat",
     "sim_1M": "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat",
-    "empty_1M": "./Data/SimulationData/simData_empty_1MIterations.dat"
+    "empty_1M": "./Data/SimulationData/simData_empty_1MIterations.dat",
+    "sim_empty_10M": "./Data/SimulationData/simData_empty_10MIterations.dat", 
+    "sim_1_2_3_10M": "./Data/SimulationData/simData_1_2_3_0_10MIterations.dat", 
+    "sim_3_4_5_10M": "./Data/SimulationData/simData_3_4_5_0_10MIterations.dat"
 }
 
 STORED_STATE_MAP = {
@@ -54,7 +59,10 @@ STORED_STATE_MAP = {
     "./Data/union_spectrum_264ghz.dat": "./Data/union_spectrum_264ghz.npz",
     "./Data/SimulationData/simData_4_6_6_0_500kIterations.dat": "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz",
     "./Data/SimulationData/simData_3_4_5_0_1MIterations.dat": "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz",
-    "./Data/SimulationData/simData_empty_1MIterations.dat": "./Data/SimulationData/simData_empty_1MIterations.npz"
+    "./Data/SimulationData/simData_empty_1MIterations.dat": "./Data/SimulationData/simData_empty_1MIterations.npz",
+    "./Data/SimulationData/simData_empty_10MIterations.dat": "./Data/SimulationData/simData_empty_10MIterations.npz", 
+    "./Data/SimulationData/simData_1_2_3_0_10MIterations.dat": "./Data/SimulationData/simData_1_2_3_0_10MIterations.npz", 
+    "./Data/SimulationData/simData_3_4_5_0_10MIterations.dat": "./Data/SimulationData/simData_3_4_5_0_10MIterations.npz"
 }
 
 # SPECTRUM / SIGNAL PROCESSING
@@ -74,7 +82,10 @@ STARTING_FREQUENCY_MAP = {
     "./Data/union_spectrum_264ghz.npz": 2590,
     "./Data/SimulationData/simData_4_6_6_0_500kIterations.npz": 2400,
     "./Data/SimulationData/simData_3_4_5_0_1MIterations.npz": 2400,
-    "./Data/SimulationData/simData_empty_1MIterations.npz": 2400
+    "./Data/SimulationData/simData_empty_1MIterations.npz": 2400,
+    "./Data/SimulationData/simData_empty_10MIterations.npz": 2400, 
+    "./Data/SimulationData/simData_1_2_3_0_10MIterations.npz": 2400, 
+    "./Data/SimulationData/simData_3_4_5_0_10MIterations.npz": 2400
 }
 
 HOCAE_WINDOW_SIZE = 32
@@ -94,6 +105,7 @@ AGENTS = {
     "ppo": 0,
     "ddrqn": 0,
     "evo_ppo": 0,
+    "meta_ppo": 0,
     "ablated_evo_ppo": 0,
     "mappo": 0
 }
@@ -109,9 +121,7 @@ PPO = {
     "lr": 2.5e-4
 }
 # PPO
-MAPPO = {
-    "agent_count": 3
-}
+MAPPO = {"agent_count": 3}
 
 # DDRQN
 DDRQN = {

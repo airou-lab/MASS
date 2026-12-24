@@ -1,34 +1,19 @@
-"""Centralized-training MAPPO agents for MASS.
 
-Each MAPPOAgent is a normal CognitiveAgent wrapper. Actors are independent;
-one MAPPOCoordinator is shared by the team and owns the centralized critic,
-joint rollout buffer, reward accumulation, synchronization, and PPO updates.
-
-For each team, create one coordinator and pass it to each agent:
-    team = MAPPOCoordinator(num_agents=N, observationSize=OBS_SIZE, ...)
-    agents = [MAPPOAgent(agent_index=i, num_agents=N, coordinator=team, ...)
-              for i in range(N)]
-
-Agents must share startIndex and iterationsPerAction. Local observations may
-be full FFT vectors or fixed-width LIMIT_OBSERVATION windows. The centralized
-critic receives all agents' local histories concatenated; no global occupancy
-state is required.
-"""
-from __future__ import annotations
-
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import numpy as np
+
 from Agents.Util.NormalWithRNG import NormalWithRNG
 from Agents.CognitiveAgent import CognitiveAgent
 
 
-class RecurrentMAPPOActor(nn.Module):
-    """Independent recurrent MAPPO actor for one radar."""
+# RECURRENT MAPPO ACTOR
+class RecurrentSpectrumMAPPO(nn.Module):
 
     def __init__(
         self,
+        device="cpu",
         observationSize=1024,
         spectrum_dim=26,
         lstm_hidden=64,
@@ -41,96 +26,7 @@ class RecurrentMAPPOActor(nn.Module):
 
         self.action_dim = action_dim
         self.fullObservation = fullObservation
-        self.lstm_hidden = lstm_hidden
-
-        self.encoder = RecurrentObservationEncoder(
-            observationSize=observationSize,
-            spectrum_dim=spectrum_dim,
-            lstm_hidden=lstm_hidden,
-            action_dim=action_dim,
-            num_heads=num_heads,
-            num_snapshots=num_snapshots,
-            fullObservation=fullObservation
-        )
-
-        # Transmission action heads
-        self.tx_mu = nn.Linear(lstm_hidden, 2)
-        self.tx_log_std = nn.Linear(lstm_hidden, 2)
-
-        # Observation-center action heads
-        if not self.fullObservation:
-            self.obs_mu = nn.Linear(lstm_hidden, action_dim - 2)
-            self.obs_log_std = nn.Linear(lstm_hidden, action_dim - 2)
-
-        self._init_heads()
-
-    def _init_heads(self):
-
-        nn.init.orthogonal_(self.tx_mu.weight, gain=0.01)
-        nn.init.zeros_(self.tx_mu.bias)
-
-        nn.init.orthogonal_(self.tx_log_std.weight, gain=0.01)
-        nn.init.constant_(self.tx_log_std.bias, -1.5)
-
-        if not self.fullObservation:
-            nn.init.orthogonal_(self.obs_mu.weight, gain=0.01)
-            nn.init.zeros_(self.obs_mu.bias)
-
-            nn.init.orthogonal_(self.obs_log_std.weight, gain=0.01)
-            nn.init.constant_(self.obs_log_std.bias, -1.5)
-
-    def forward(
-        self,
-        pulse_seq_batch,
-        prevAction,
-        observationCenters=None,
-        cpiIndices=None,
-        hidden=None
-    ):
-
-        lstm_out, hidden = self.encoder(
-            pulse_seq_batch,
-            prevAction,
-            observationCenters,
-            cpiIndices,
-            hidden
-        )
-
-        tx_mu = self.tx_mu(lstm_out)
-        tx_log_std = self.tx_log_std(lstm_out).clamp(-3.0, 1.0)
-
-        if not self.fullObservation:
-            obs_mu = self.obs_mu(lstm_out)
-            obs_log_std = self.obs_log_std(lstm_out).clamp(-3.0, 1.0)
-
-            return (
-                tx_mu,
-                tx_log_std,
-                obs_mu,
-                obs_log_std,
-                lstm_out,
-                hidden
-            )
-
-        return tx_mu, tx_log_std, lstm_out, hidden
-
-class RecurrentObservationEncoder(nn.Module):
-    """Recurrent encoder for one radar's observation history."""
-
-    def __init__(
-        self,
-        observationSize=1024,
-        spectrum_dim=26,
-        lstm_hidden=64,
-        action_dim=6,
-        num_heads=3,
-        num_snapshots=20,
-        fullObservation=False
-    ):
-        super().__init__()
-
-        self.action_dim = action_dim
-        self.fullObservation = fullObservation
+        self.device = device
         self.lstm_hidden = lstm_hidden
 
         extra_features = 1 if fullObservation else 2
@@ -140,21 +36,29 @@ class RecurrentObservationEncoder(nn.Module):
 
         if self.snapshot_dim % num_heads != 0:
             self.snapshot_dim = (
-                (self.snapshot_dim + num_heads - 1) // num_heads
+                (self.snapshot_dim + num_heads - 1)
+                // num_heads
             ) * num_heads
 
         self.encoded_dim = 2 * self.snapshot_dim
 
-        # Intra-pulse encoder
-        self.embedding = nn.Linear(observationSize, spectrum_dim)
+        # Spectrum embedding
+        self.embedding = nn.Linear(
+            observationSize,
+            spectrum_dim
+        )
 
         self.snapshot_projection = nn.Linear(
             self.input_snapshot_dim,
             self.snapshot_dim
         )
 
-        self.pos_embedding = nn.Parameter(torch.zeros(1, num_snapshots, self.snapshot_dim))
+        # Positional encoding
+        self.pos_embedding = nn.Parameter(
+            torch.zeros(1, num_snapshots, self.snapshot_dim)
+        )
 
+        # Intra-pulse attention
         self.snapshot_attn = nn.MultiheadAttention(
             embed_dim=self.snapshot_dim,
             num_heads=num_heads,
@@ -169,13 +73,29 @@ class RecurrentObservationEncoder(nn.Module):
             nn.Linear(64, 1)
         )
 
-        # Temporal memory across decisions
+        # Temporal memory
         self.lstm = nn.LSTM(
             input_size=self.encoded_dim + self.action_dim + 1,
             hidden_size=lstm_hidden,
             batch_first=True
         )
 
+        # Actor heads
+        self.tx_mu = nn.Linear(lstm_hidden, 2)
+        self.tx_log_std = nn.Linear(lstm_hidden, 2)
+
+        if not fullObservation:
+            self.obs_mu = nn.Linear(
+                lstm_hidden,
+                action_dim - 2
+            )
+
+            self.obs_log_std = nn.Linear(
+                lstm_hidden,
+                action_dim - 2
+            )
+
+        self.to(device)
         self._init_weights()
 
     def _init_weights(self):
@@ -211,8 +131,24 @@ class RecurrentObservationEncoder(nn.Module):
                     with torch.no_grad():
                         p[n // 4:n // 2] = 1.0
 
-    def encode_pulse(self, pulse_seq, observationCenters=None):
+        # TX actor
+        nn.init.orthogonal_(self.tx_mu.weight, gain=0.01)
+        nn.init.zeros_(self.tx_mu.bias)
 
+        nn.init.orthogonal_(self.tx_log_std.weight, gain=0.01)
+        nn.init.constant_(self.tx_log_std.bias, -1.0)
+
+        # Observation actor
+        if not self.fullObservation:
+            nn.init.orthogonal_(self.obs_mu.weight, gain=0.01)
+            nn.init.zeros_(self.obs_mu.bias)
+            nn.init.orthogonal_(
+                self.obs_log_std.weight,
+                gain=0.01
+            )
+            nn.init.constant_(self.obs_log_std.bias, -1.0)
+
+    def encode_pulse(self, pulse_seq, observationCenters=None):
         x = F.relu(self.embedding(pulse_seq))
 
         time_pos = torch.linspace(
@@ -224,23 +160,30 @@ class RecurrentObservationEncoder(nn.Module):
         ).view(1, x.size(1), 1).expand(x.size(0), -1, -1)
 
         if not self.fullObservation:
-            x = torch.cat([x, observationCenters, time_pos], dim=-1)
+            x = torch.cat(
+                [x, observationCenters, time_pos],
+                dim=-1
+            )
         else:
             x = torch.cat([x, time_pos], dim=-1)
 
         x = self.snapshot_projection(x)
+
         x = x + self.pos_embedding[:, :x.size(1), :]
 
         attn_out, _ = self.snapshot_attn(x, x, x)
+
         x = self.attn_norm(x + attn_out)
 
-        # Attention pooling
         scores = self.snapshot_score(x).squeeze(-1)
+
         weights = torch.softmax(scores, dim=1)
 
-        attended = torch.sum(x * weights.unsqueeze(-1), dim=1)
+        attended = torch.sum(
+            x * weights.unsqueeze(-1),
+            dim=1
+        )
 
-        # Sparse-event pooling
         sparse = x.max(dim=1).values
 
         return torch.cat([attended, sparse], dim=-1)
@@ -254,23 +197,29 @@ class RecurrentObservationEncoder(nn.Module):
         hidden=None
     ):
         """
-        pulse_seq_batch:    (B,T,S,observationSize)
-        prevAction:         (B,T,action_dim)
-        observationCenters:(B,T,S,1), when partially observed
-        cpiIndices:         (B,T,1)
-        hidden:             LSTM hidden state
+        pulse_seq_batch:
+            (B, T, S, observationSize)
 
         Returns:
-            encoded_history: (B,T,lstm_hidden)
-            hidden:          updated LSTM hidden state
+            Actor distributions
+            recurrent_features: (B, T, lstm_hidden)
+            hidden
         """
 
-        B, T, S, num_features = pulse_seq_batch.shape
+        B, T, S, F_dim = pulse_seq_batch.shape
 
-        pulse_seq_batch = pulse_seq_batch.reshape(B * T, S, num_features)
+        pulse_seq_batch = pulse_seq_batch.reshape(
+            B * T,
+            S,
+            F_dim
+        )
 
         if not self.fullObservation:
-            observationCenters = observationCenters.reshape(B * T, S, 1)
+            observationCenters = observationCenters.reshape(
+                B * T,
+                S,
+                1
+            )
 
         encoded = self.encode_pulse(
             pulse_seq_batch,
@@ -279,973 +228,415 @@ class RecurrentObservationEncoder(nn.Module):
 
         encoded = encoded.reshape(B, T, -1)
 
-        lstmInput = torch.cat(
+        lstm_input = torch.cat(
             [encoded, prevAction, cpiIndices],
             dim=-1
         )
 
-        lstm_out, hidden = self.lstm(lstmInput, hidden)
+        recurrent_features, hidden = self.lstm(
+            lstm_input,
+            hidden
+        )
 
-        return lstm_out, hidden
+        tx_mu = self.tx_mu(recurrent_features)
+
+        tx_log_std = self.tx_log_std(recurrent_features)
+
+        if not self.fullObservation:
+            obs_mu = self.obs_mu(recurrent_features)
+            obs_log_std = self.obs_log_std(recurrent_features)
+
+            return (
+                tx_mu,
+                tx_log_std,
+                obs_mu,
+                obs_log_std,
+                recurrent_features,
+                hidden
+            )
+
+        return (
+            tx_mu,
+            tx_log_std,
+            recurrent_features,
+            hidden
+        )
 
 
+# CENTRALIZED CRITIC
 class CentralizedMAPPOCritic(nn.Module):
     def __init__(
         self,
-        num_agents,
-        lstm_hidden=64
+        num_agents=3,
+        hidden_dim=64,
+        critic_hidden=256
     ):
         super().__init__()
 
-        joint_dim = num_agents * lstm_hidden
-
-        hidden_dim = 128
+        self.num_agents = num_agents
+        self.hidden_dim = hidden_dim
 
         self.value = nn.Sequential(
-            nn.Linear(joint_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.LayerNorm(hidden_dim),
-            nn.GELU(),
-
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.LayerNorm(hidden_dim // 2),
-            nn.GELU(),
-
-            nn.Linear(hidden_dim // 2, num_agents),
+            nn.Linear(num_agents * hidden_dim, critic_hidden),
+            nn.Tanh(),
+            nn.Linear(critic_hidden, critic_hidden),
+            nn.Tanh(),
+            nn.Linear(critic_hidden, num_agents)
         )
 
-        # Small initial value predictions.
-        # nn.init.orthogonal_(self.value.weight, gain=1.0)
-        nn.init.constant_(self.value[-1].bias, 0.0)
-        nn.init.zeros_(self.value[-1].weight)
+        for layer in self.value:
+            if isinstance(layer, nn.Linear):
+                gain = 1.0 if layer is self.value[-1] else np.sqrt(2)
+                nn.init.orthogonal_(
+                    layer.weight,
+                    gain=gain
+                )
+                nn.init.zeros_(layer.bias)
 
-    def forward(self, agent_features):
-        # (B, T, N, H) -> (B, T, N*H)
-        joint_features = agent_features.flatten(start_dim=-2)
+    def forward(self, joint_features):
+        """
+        joint_features:
+            (B, T, N, H)
 
-        print(
-            "Critic input:",
-            joint_features.mean().item(),
-            joint_features.std().item(),
-            joint_features.min().item(),
-            joint_features.max().item()
-        )
+        Returns:
+            (B, T, N)
+        """
+        B, T, N, H = joint_features.shape
 
-        # (B, T, N)
-        return self.value(joint_features)
+        if N != self.num_agents:
+            raise ValueError(f"Expected {self.num_agents} agents, received {N}")
 
+        x = joint_features.reshape(B, T, N * H)
 
+        return self.value(x)
+
+# SHARED MAPPO COORDINATOR
 class MAPPOCoordinator:
-    """Shared team state, centralized critic, and joint rollout manager."""
-
     def __init__(
         self,
-        num_agents,
-        observationSize=307,
-        spectrum_dim=26,
-        lstm_hidden=64,
-        action_dim=6,
-        num_heads=3,
-        num_snapshots=20,
-        fullObservation=False,
+        num_agents=3,
         device="cpu",
-        actor_lr=1e-4,
-        critic_lr=3e-4,
-        gamma=0.9514,
-        lam=0.9514,
-        clip=0.277,
-        entropy_coef=0.04019,
-        batch_size=64,
-        bptt_chunk=20,
-        rollout_length=256,
-        epochs=4,
-        hidden_dim=128,
+        hidden_dim=64,
+        critic_hidden=256,
+        lr=3.0e-4,
+        horizon=1024,
+        gamma=0.9617,
+        lam=0.9166,
+        num_epochs=10,
+        batch_size=16,
+        bptt_chunk=32,
+        clip_eps=0.28,
+        value_coef=0.5,
         max_grad_norm=0.5,
         seed=None
     ):
-        self.num_agents = int(num_agents)
         self.device = torch.device(device)
-        self.seed = seed
-        self.torchRng = torch.Generator(device=device)
-        if seed is not None:
-            self.torchRng.manual_seed(seed)
-
-        self.fullObservation = bool(fullObservation)
-        self.observationSize = int(observationSize)
-        self.spectrum_dim = int(spectrum_dim)
-        self.lstm_hidden = int(lstm_hidden)
-        self.action_dim = int(action_dim)
-        self.num_snapshots = int(num_snapshots)
-        self.num_heads = int(num_heads)
-
-        self.gamma = float(gamma)
-        self.lam = float(lam)
-        self.clip = float(clip)
-        self.entropy_coef = float(entropy_coef)
-
-        self.batch_size = int(batch_size)
-        self.bptt_chunk = int(bptt_chunk)
-        self.rollout_length = int(rollout_length)
-        self.epochs = int(epochs)
-        self.max_grad_norm = float(max_grad_norm)
+        self.num_agents = num_agents
+        self.horizon = horizon
+        self.gamma = gamma
+        self.lam = lam
+        self.num_epochs = num_epochs
+        self.batch_size = batch_size
+        self.bptt_chunk = bptt_chunk
+        self.clip_eps = clip_eps
+        self.value_coef = value_coef
+        self.max_grad_norm = max_grad_norm
+        self.agents = []
 
         self.critic = CentralizedMAPPOCritic(
-            num_agents=self.num_agents,
-            lstm_hidden=self.lstm_hidden
-        ).to(self.device)
+            num_agents=num_agents,
+            hidden_dim=hidden_dim,
+            critic_hidden=critic_hidden
+        ).to(device)
 
-        self.critic_optimizer = torch.optim.Adam(
+        self.optimizer = torch.optim.Adam(
             self.critic.parameters(),
-            lr=critic_lr
+            lr=lr
         )
 
-        self.agents = {}
-        self.actor_lr = float(actor_lr)
-        self.actor_optimizers = {}
+        self.rng = torch.Generator(device=device)
 
-        self.transitions = []
-        self.pending_actions = {}
+        if seed is not None:
+            self.rng.manual_seed(seed)
 
-        self.previous_pending = None
-
-        self.interval_rewards = np.zeros(
-            self.num_agents,
-            dtype=np.float32
-        )
-
-        self.training_updates = 0
-        
-        self.eval_mode = False
-        # Tracks which agents have reached the current episode boundary.
-        self.ending_agents = set()
+        self.update_count = 0
 
     def register(self, agent):
-        idx = int(agent.agent_index)
+        if len(self.agents) >= self.num_agents:
+            raise RuntimeError("Too many agents registered.")
 
-        if not 0 <= idx < self.num_agents:
-            raise ValueError(
-                f"Invalid agent index {idx}; expected 0 to {self.num_agents - 1}."
-            )
+        if agent in self.agents:
+            raise RuntimeError("Agent already registered.")
 
-        if idx in self.agents:
-            raise ValueError(f"Agent {idx} is already registered.")
+        self.agents.append(agent)
 
-        if len(self.agents) > 0:
-            reference = next(iter(self.agents.values()))
-
-            if agent.observationSize != reference.observationSize:
-                raise ValueError(
-                    "All agents must use the same observation size."
-                )
-
-        self.agents[idx] = agent
-
-        self.actor_optimizers[idx] = torch.optim.Adam(
-            agent.policy.parameters(),
-            lr=self.actor_lr
-        )
-    
-    def joint_decision(self, agent):
-        idx = int(agent.agent_index)
-
-        if idx in self.pending_actions:
-            raise RuntimeError(f"Agent {idx} submitted more than once for a joint decision.")
-
-        self.pending_actions[idx] = list(agent._pending)
-
-        if len(self.pending_actions) < self.num_agents:
-            return
-
-        lengths = [
-            len(self.pending_actions[i])
-            for i in range(self.num_agents)
-        ]
-
-        if len(set(lengths)) != 1:
-            raise RuntimeError(f"Agents have different numbers of pulse records: {lengths}")
-
-        # All agents have submitted their completed interval.
-        actor_data = {
-            i: list(self.pending_actions[i])
-            for i in range(self.num_agents)
-        }
-
-        # Store the reward with the actor data that generated it.
-        self.transitions.append({
-            "actor_data": actor_data,
-            "rewards": torch.tensor(
-                self.interval_rewards.copy(),
-                dtype=torch.float32
-            ),
-            "done": torch.zeros(
-                self.num_agents,
-                dtype=torch.float32
-            )
-        })
-
-        self.interval_rewards.fill(0.0)
-        self.pending_actions.clear()
-
-        if len(self.transitions) >= self.rollout_length:
-            self.update()
-
-    def add_reward(self, agent_index, reward):
-        self.interval_rewards[agent_index] += float(reward)
-
-    @torch.enable_grad()
-    def update(self):
-        if self.eval_mode or len(self.transitions) == 0:
-            return
-
+    def _check_agents(self):
         if len(self.agents) != self.num_agents:
             raise RuntimeError(
                 f"Expected {self.num_agents} registered agents, "
                 f"found {len(self.agents)}."
             )
 
-        # Build recurrent sequences from stored pulse records
-        def build_agent_sequence(records, agent_index):
-            """
-            Convert one agent's pulse records into recurrent input tensors.
+    def update_if_ready(self):
 
-            Returns:
-                obs:       (1,T,S,F)
-                prev:      (1,T,A)
-                centers:   (1,T,S,1), or None
-                cpi:       (1,T,1)
-                hidden:    initial actor hidden state, or None
-            """
-            if len(records) == 0:
-                raise ValueError(f"Agent {agent_index} has an empty recurrent sequence.")
+        self._check_agents()
 
-            obs = torch.cat(
-                [r["obs"] for r in records],
-                dim=0
-            ).unsqueeze(0).to(self.device)
+        if any(agent.eval_mode for agent in self.agents):
+            return
 
-            prev = torch.cat(
-                [r["prev_action"] for r in records],
-                dim=1
-            ).to(self.device)
+        # Wait until every agent has stored the same number
+        # of transitions.
+        lengths = [
+            len(agent.rewards)
+            for agent in self.agents
+        ]
 
-            cpi = torch.cat(
-                [r["cpi"] for r in records],
-                dim=1
-            ).to(self.device)
+        if len(set(lengths)) != 1:
+            return
 
-            if self.fullObservation:
-                centers = None
+        H = lengths[0]
+        if H < self.horizon:
+            return
+
+        # Verify all rollout buffers are aligned.
+        for i, agent in enumerate(self.agents):
+            buffers = {
+                "states": len(agent.states),
+                "features": len(agent.features),
+                "actions": len(agent.raw_actions),
+                "TX log probs": len(agent.tx_log_probs),
+                "OBS log probs": len(agent.obs_log_probs),
+                "hidden states": len(agent.hiddens),
+                "previous actions": len(agent.prevActions),
+                "CPI indices": len(agent.cpiIndices),
+                "TX flags": len(agent.txDecisionFlags),
+            }
+
+            if not self.full_buffer_check(agent, H):
+                raise RuntimeError(f"Agent {i} rollout buffer mismatch: {buffers}")
+
+        self.update()
+
+
+    def full_buffer_check(self, agent, H):
+        required = [
+            agent.states,
+            agent.features,
+            agent.raw_actions,
+            agent.tx_log_probs,
+            agent.obs_log_probs,
+            agent.hiddens,
+            agent.prevActions,
+            agent.cpiIndices,
+            agent.txDecisionFlags,
+            agent.rewards,
+            agent.dones,
+        ]
+
+        return all(len(buffer) == H for buffer in required)
+
+    @torch.no_grad()
+    def _bootstrap_features(self):
+        features = []
+
+        for agent in self.agents:
+            feature = agent._get_bootstrap_feature()
+            features.append(feature)
+
+        return torch.stack(features, dim=1)
+
+    def update(self):
+
+        self._check_agents()
+        device = self.device
+
+        H = len(self.agents[0].rewards)
+        if H == 0:
+            return
+
+        # Joint rollout
+        joint_features = torch.stack(
+            [torch.cat(agent.features, dim=0) for agent in self.agents],
+            dim=1
+        ).to(device)
+
+        # (H, N, hidden_dim)
+
+        rewards = torch.stack(
+            [
+                torch.tensor(
+                    agent.rewards,
+                    dtype=torch.float32,
+                    device=device
+                )
+                for agent in self.agents
+            ],
+            dim=1
+        )
+
+        dones = torch.stack(
+            [
+                torch.tensor(
+                    agent.dones,
+                    dtype=torch.float32,
+                    device=device
+                )
+                for agent in self.agents
+            ],
+            dim=1
+        )
+
+        # Bootstrap
+        next_features = self._bootstrap_features()
+
+        # Expected: (N, hidden_dim)
+        if next_features.ndim == 3:
+            # Handle either (N, T, H) or (T, N, H)
+            if next_features.shape[0] == self.num_agents:
+                next_features = next_features[:, -1, :]
+            elif next_features.shape[1] == self.num_agents:
+                next_features = next_features[-1, :, :]
+
+        if next_features.ndim != 2:
+            raise RuntimeError(
+                f"Expected bootstrap features (N, H), "
+                f"received {tuple(next_features.shape)}"
+            )
+
+        # Correct a transposed (H, N) result.
+        if next_features.shape[0] != self.num_agents:
+            if next_features.shape[1] == self.num_agents:
+                next_features = next_features.T
             else:
-                centers = torch.cat(
-                    [r["observation_centers"] for r in records],
-                    dim=1
-                ).to(self.device)
-
-            initial_hidden = records[0]["hidden"]
-
-            if initial_hidden is not None:
-                initial_hidden = tuple(
-                    x.to(self.device)
-                    for x in initial_hidden
+                raise RuntimeError(
+                    f"Expected {self.num_agents} bootstrap agents, "
+                    f"received shape {tuple(next_features.shape)}"
                 )
-
-            return obs, prev, centers, cpi, initial_hidden
-
-        @torch.no_grad()
-        def build_bootstrap_features():
-            """
-            Construct centralized critic features from the agents'
-            current lastPulseStates.
-            Returns:
-                features: (1, 1, N, H)
-            """
-            next_features = []
-
-            for i in range(self.num_agents):
-                agent = self.agents[i]
-
-                # The environment has now stored the resulting state.
-                state_seq = agent._get_observation_sequence().unsqueeze(0)
-                num_snapshots = state_seq.shape[1]
-
-                # Observation centers.
-                if not self.fullObservation:
-                    observation_centers = agent.getObservationCenters(num_snapshots)
-                    observation_centers = torch.as_tensor(
-                        observation_centers,
-                        dtype=torch.float32,
-                        device=self.device
-                    ).view(1, 1, num_snapshots, 1)
-                else:
-                    observation_centers = None
-
-                # Previous action: the action that produced this next state.
-                if agent.currentAction is not None:
-                    prev_action = [
-                        agent.currentAction[0] / agent.fftSize,
-                        agent.currentAction[1] / agent.fftSize,
-                    ]
-                    if not self.fullObservation:
-                        prev_action.extend(float(x) for x in agent.currentObservationCenters)
-                else:
-                    action_dim = (2 if self.fullObservation else 2 + agent.observationCenterCount)
-                    prev_action = [0.0] * action_dim
-
-                prev_action_tensor = torch.as_tensor(
-                    prev_action,
-                    dtype=torch.float32,
-                    device=self.device
-                ).view(1, 1, -1)
-
-                # CPI input for the next decision.
-                cpi_tensor = torch.tensor(
-                    1.0 if agent.cpiIndex == 0 else 0.0,
-                    dtype=torch.float32,
-                    device=self.device
-                ).view(1, 1, 1)
-
-                hidden = agent.hidden
-
-                was_training = agent.policy.training
-                agent.policy.eval()
-
-                output = agent.policy(
-                    state_seq.unsqueeze(1),
-                    prev_action_tensor,
-                    observation_centers,
-                    cpi_tensor,
-                    hidden
-                )
-
-                # Both actor variants return actor_feature as the
-                # second-to-last output.
-                actor_feature = output[-2]
-
-                if was_training:
-                    agent.policy.train()
-
-                next_features.append(actor_feature.detach())
-
-            # (1, 1, N, H)
-            return torch.stack(next_features, dim=2)
-
-        def build_joint_features(actor_data):
-            """
-            Assemble synchronized actor features for the centralized critic.
-
-            Returns:
-                features: (1,T,N,H)
-            """
-            agent_features = []
-
-            for i in range(self.num_agents):
-                records = actor_data[i]
-
-                if len(records) == 0:
-                    raise ValueError(f"Agent {i} has an empty feature sequence.")
-
-                features = torch.cat(
-                    [r["actor_feature"] for r in records],
-                    dim=1
-                ).to(self.device)
-
-                agent_features.append(features)
-
-            lengths = [features.shape[1] for features in agent_features]
-
-            if len(set(lengths)) != 1:
-                raise RuntimeError(f"Agent feature sequences are misaligned: {lengths}")
-
-            return torch.stack(agent_features, dim=2)
-
-        # Validate and prepare transitions
-        num_transitions = len(self.transitions)
-
-        for t, transition in enumerate(self.transitions):
-            if "actor_data" not in transition:
-                raise KeyError(f"Transition {t} is missing actor_data.")
-
-            if len(transition["actor_data"]) != self.num_agents:
-                raise ValueError(
-                    f"Transition {t} does not contain data for "
-                    "every agent."
-                )
-
-            lengths = [
-                len(transition["actor_data"][i])
-                for i in range(self.num_agents)
-            ]
-
-            if len(set(lengths)) != 1:
-                raise ValueError(
-                    f"Transition {t} has misaligned agent sequences: "
-                    f"{lengths}."
-                )
-
-        rewards = torch.stack([
-            torch.as_tensor(
-                transition["rewards"],
-                dtype=torch.float32
-            )
-            for transition in self.transitions
-        ]).to(self.device)
-
-        dones = torch.stack([
-            torch.as_tensor(
-                transition["done"],
-                dtype=torch.float32
-            )
-            for transition in self.transitions
-        ]).to(self.device)
-
-        # Shape: (num_transitions, num_agents)
-        if rewards.shape != (num_transitions, self.num_agents):
-            raise ValueError(f"Unexpected reward shape: {tuple(rewards.shape)}.")
-
-        # Calculate old critic values and bootstrap value
-        self.critic.eval()
-
-        old_values = []
 
         with torch.no_grad():
-            for transition in self.transitions:
-                features = build_joint_features(transition["actor_data"])
-                values = self.critic(features)
-                old_values.append(values[0, -1])
+            next_value = self.critic(next_features.unsqueeze(0).unsqueeze(0))[0, 0]
+            old_values = self.critic(joint_features.unsqueeze(0))[0]
 
-            old_values = torch.stack(old_values)
+        # GAE: independent advantages per agent
+        advantages = torch.zeros_like(rewards)
 
-            # V(s_{t+1}) for each interval.
-            next_values = torch.zeros_like(old_values)
+        gae = torch.zeros(
+            self.num_agents,
+            dtype=torch.float32,
+            device=device
+        )
 
-            if num_transitions > 1:
-                next_values[:-1] = old_values[1:]
-
-            # Bootstrap only if the final transition is nonterminal.
-            if not torch.all(dones[-1] == 1.0):
-                bootstrap_features = build_bootstrap_features()
-                bootstrap_values = self.critic(bootstrap_features)
-                next_values[-1] = bootstrap_values[0, -1]
-
-            # Generalized Advantage Estimation
-            advantages = torch.zeros_like(rewards)
-            gae = torch.zeros(
-                self.num_agents,
-                dtype=torch.float32,
-                device=self.device
+        for t in reversed(range(H)):
+            delta = (
+                rewards[t]
+                + self.gamma
+                * next_value
+                * (1.0 - dones[t])
+                - old_values[t]
             )
+            gae = (
+                delta
+                + self.gamma
+                * self.lam
+                * (1.0 - dones[t])
+                * gae
+            )
+            advantages[t] = gae
+            next_value = old_values[t]
 
-            for t in reversed(range(num_transitions)):
-                alive = 1.0 - dones[t]
-                delta = (rewards[t] + self.gamma * next_values[t] * alive - old_values[t])
-                gae = (delta + self.gamma * self.lam * alive * gae)
-                advantages[t] = gae
+        returns = advantages + old_values
 
-            returns = advantages + old_values
-            
-            value_mean = old_values.mean(dim=0)
-            value_std = old_values.std(dim=0)
-
-            print("\n========== MAPPO TARGET DIAGNOSTICS ==========")
-
-            for i in range(self.num_agents):
-                r = returns[:, i]
-                a = advantages[:, i]
-
-                print(f"Agent {i + 1}:")
-                print(
-                    f"  Returns:    mean={r.mean().item():+.5f}, "
-                    f"std={r.std(unbiased=False).item():.5f}, "
-                    f"min={r.min().item():+.5f}, "
-                    f"max={r.max().item():+.5f}"
-                )
-                print(
-                    f"  Advantages: mean={a.mean().item():+.5f}, "
-                    f"std={a.std(unbiased=False).item():.5f}, "
-                    f"min={a.min().item():+.5f}, "
-                    f"max={a.max().item():+.5f}"
-                )
-
-            print("==============================================\n")
-
-            print("Critic value means:", value_mean)
-            print("Critic value std:", value_std)
-
-            # Normalize independently for each agent.
-            adv_mean = advantages.mean(dim=0, keepdim=True)
-            adv_std = advantages.std(
+        # Normalize separately for each agent
+        advantages = (
+            advantages - advantages.mean(dim=0, keepdim=True)
+        ) / (
+            advantages.std(
                 dim=0,
-                keepdim=True,
-                unbiased=False
+                unbiased=False,
+                keepdim=True
+            ) + 1e-8
+        )
+
+        # Centralized critic optimization
+        critic_loss_total = 0.0
+        for _ in range(self.num_epochs):
+            permutation = torch.randperm(
+                H,
+                generator=self.rng,
+                device=device
             )
 
-            advantages = (advantages - adv_mean) / (adv_std + 1e-8)
+            for start in range(0, H, self.batch_size):
+                idx = permutation[start:start + self.batch_size]
+                features_batch = joint_features[idx].detach()
+                returns_batch = returns[idx]
+                value_pred = self.critic(features_batch.unsqueeze(0))[0]
 
-        # PPO optimization
-        self.critic.train()
-
-        for agent in self.agents.values():
-            agent.policy.train()
-
-        for epoch in range(self.epochs):
-                
-            order = torch.randperm(
-                num_transitions,
-                generator=self.torchRng,
-                device=self.device
-            )
-            for start in range(0, num_transitions, self.batch_size):
-
-                critic_predictions = []
-                critic_targets = []
-
-                ids = order[start:start + self.batch_size].tolist()
-
-                # Clear all gradients before accumulating this minibatch.
-                self.critic_optimizer.zero_grad(set_to_none=True)
-
-                for optimizer in self.actor_optimizers.values():
-                    optimizer.zero_grad(set_to_none=True)
-
-                total_actor_loss = torch.zeros(
-                    (),
-                    dtype=torch.float32,
-                    device=self.device
-                )
-
-                total_entropy = torch.zeros(
-                    (),
-                    dtype=torch.float32,
-                    device=self.device
-                )
-
-                total_value_loss = torch.zeros(
-                    (),
-                    dtype=torch.float32,
-                    device=self.device
-                )
-
-                # Recurrent actor updates
-                for i in range(self.num_agents):
-                    actor = self.agents[i].policy
-
-                    agent_actor_loss = torch.zeros(
-                        (),
-                        dtype=torch.float32,
-                        device=self.device
+                critic_loss = (
+                    self.value_coef * 0.5
+                    * F.mse_loss(
+                        value_pred,
+                        returns_batch
                     )
-
-                    agent_entropy = torch.zeros(
-                        (),
-                        dtype=torch.float32,
-                        device=self.device
-                    )
-
-                    valid_tx_count = 0
-                    valid_obs_count = 0
-
-                    for t in ids:
-                        records = self.transitions[t]["actor_data"][i]
-                        (obs, prev, centers, cpi, initial_hidden) = build_agent_sequence(records, i)
-
-                        output = actor(obs, prev, centers, cpi, initial_hidden)
-
-                        if self.fullObservation:
-                            tx_mu, tx_log_std, _, _ = output
-                            obs_mu = obs_log_std = None
-                        else:
-                            (tx_mu, tx_log_std, obs_mu, obs_log_std, _, _) = output
-
-                        # Each record is one recurrent timestep.
-                        # Remove the batch dimension.
-                        tx_mu = tx_mu[0]
-                        tx_log_std = tx_log_std[0]
-
-                        # Transmission action PPO loss
-                        tx_indices = [
-                            j for j, record in enumerate(records)
-                            if record["tx_raw_action"] is not None
-                        ]
-
-                        if tx_indices:
-                            indices = torch.as_tensor(
-                                tx_indices,
-                                dtype=torch.long,
-                                device=self.device
-                            )
-
-                            raw_actions = torch.cat([
-                                records[j]["tx_raw_action"]
-                                for j in tx_indices
-                            ], dim=0).to(self.device)
-
-                            old_logp = torch.cat([
-                                records[j]["tx_log_prob"]
-                                for j in tx_indices
-                            ], dim=0).to(self.device).reshape(-1)
-
-                            tx_dist = NormalWithRNG(
-                                tx_mu[indices],
-                                tx_log_std[indices].exp()
-                            )
-
-                            squashed_actions = torch.tanh(raw_actions)
-
-                            new_logp = (
-                                tx_dist.log_prob(raw_actions)
-                                - torch.log(
-                                    1.0 - squashed_actions.square() + 1e-6
-                                )
-                            ).sum(dim=-1)
-
-                            ratio = torch.exp(new_logp - old_logp)
-
-                            adv = advantages[t, i].expand_as(ratio)
-
-                            surrogate1 = ratio * adv
-
-                            surrogate2 = (
-                                torch.clamp(
-                                    ratio,
-                                    1.0 - self.clip,
-                                    1.0 + self.clip
-                                ) * adv
-                            )
-
-                            tx_loss = -torch.minimum(
-                                surrogate1,
-                                surrogate2
-                            ).mean()
-
-                            agent_actor_loss += tx_loss
-                            agent_entropy += (tx_dist.entropy().sum(dim=-1).mean())
-
-                            valid_tx_count += 1
-
-                        # Observation-center action PPO loss
-                        if not self.fullObservation:
-                            obs_mu_t = obs_mu[0]
-                            obs_log_std_t = obs_log_std[0]
-
-                            obs_indices = [
-                                j for j, record in enumerate(records)
-                                if record["obs_raw_action"] is not None
-                            ]
-
-                            if obs_indices:
-                                indices = torch.as_tensor(
-                                    obs_indices,
-                                    dtype=torch.long,
-                                    device=self.device
-                                )
-
-                                raw_actions = torch.cat([
-                                    records[j]["obs_raw_action"]
-                                    for j in obs_indices
-                                ], dim=0).to(self.device)
-
-                                old_logp = torch.cat([
-                                    records[j]["obs_log_prob"]
-                                    for j in obs_indices
-                                ], dim=0).to(self.device).reshape(-1)
-
-                                obs_dist = NormalWithRNG(
-                                    obs_mu_t[indices],
-                                    obs_log_std_t[indices].exp()
-                                )
-
-                                squashed_actions = torch.tanh(raw_actions)
-
-                                new_logp = (
-                                    obs_dist.log_prob(raw_actions)
-                                    - torch.log(
-                                        1.0 - squashed_actions.square() + 1e-6
-                                    )
-                                ).sum(dim=-1)
-
-                                ratio = torch.exp(new_logp - old_logp)
-
-                                # The observation-center actions are
-                                # associated with the same interval reward.
-                                adv = advantages[t, i].expand_as(ratio)
-
-                                surrogate1 = ratio * adv
-
-                                surrogate2 = (
-                                    torch.clamp(
-                                        ratio,
-                                        1.0 - self.clip,
-                                        1.0 + self.clip
-                                    ) * adv
-                                )
-
-                                obs_loss = -torch.minimum(
-                                    surrogate1,
-                                    surrogate2
-                                ).mean()
-
-                                agent_actor_loss += obs_loss
-                                agent_entropy += (obs_dist.entropy().sum(dim=-1).mean())
-
-                                valid_obs_count += 1
-
-                    # Average over intervals containing the relevant actions.
-                    num_valid = valid_tx_count + valid_obs_count
-
-                    if num_valid > 0:
-                        agent_actor_loss = (agent_actor_loss / num_valid)
-                        agent_entropy = (agent_entropy / num_valid)
-                        total_actor_loss += (agent_actor_loss / self.num_agents)
-                        total_entropy += (agent_entropy / self.num_agents)
-
-                # Centralized critic update
-                for t in ids:
-                    transition = self.transitions[t]
-
-                    features = build_joint_features(transition["actor_data"])
-
-                    predicted_values = self.critic(features)
-
-                    # One value estimate per agent at the final
-                    # timestep of the recurrent interval.
-                    predicted = predicted_values[0, -1]
-
-                    target = returns[t]
-
-                    critic_predictions.append(predicted.detach())
-                    critic_targets.append(target.detach())
-
-                    total_value_loss += F.mse_loss(
-                        predicted,
-                        target
-                    )
-
-                total_value_loss /= len(ids)
-
-                # Combined MAPPO loss
-                loss = (
-                    total_actor_loss
-                    + 0.5 * total_value_loss
-                    - self.entropy_coef * total_entropy
                 )
 
-                loss.backward()
-
-                # Clip critic gradients.
-                critic_grad_norm = nn.utils.clip_grad_norm_(
+                self.optimizer.zero_grad()
+                critic_loss.backward()
+                torch.nn.utils.clip_grad_norm_(
                     self.critic.parameters(),
                     self.max_grad_norm
                 )
 
-                # Clip each independent actor's gradients.
-                for i in range(self.num_agents):
-                    nn.utils.clip_grad_norm_(
-                        self.agents[i].policy.parameters(),
-                        self.max_grad_norm
-                    )
+                self.optimizer.step()
+                critic_loss_total += critic_loss.item()
 
-                with torch.no_grad():
-                    param_norm = torch.sqrt(sum(
-                        torch.sum(p ** 2)
-                        for p in self.critic.parameters()
-                    ))
-                print(f"Critic parameter norm: {param_norm.item():.6f}")
+        # Independent actor optimization
 
-                with torch.no_grad():
-                    print(
-                        "Critic weight norm:",
-                        self.critic.value[-1].weight.norm().item()
-                    )
-                    print(
-                        "Critic bias:",
-                        self.critic.value[-1].bias.detach().cpu().numpy()
-                    )
-                    print(
-                        "Critic weight max:",
-                        self.critic.value[-1].weight.abs().max().item()
-                    )
+        for i, agent in enumerate(self.agents):
+            agent._update_actor(advantages[:, i], returns[:, i])
 
-                # Apply updates.
-                self.critic_optimizer.step()
-
-                with torch.no_grad():
-                    print(
-                        "Critic weight norm:",
-                        self.critic.value[-1].weight.norm().item()
-                    )
-                    print(
-                        "Critic bias:",
-                        self.critic.value[-1].bias.detach().cpu().numpy()
-                    )
-                    print(
-                        "Critic weight max:",
-                        self.critic.value[-1].weight.abs().max().item()
-                    )
-                
-                with torch.no_grad():
-                    param_norm = torch.sqrt(sum(
-                        torch.sum(p ** 2)
-                        for p in self.critic.parameters()
-                    ))
-                print(f"Critic parameter norm: {param_norm.item():.6f}")
-                print(
-                    f"Critic grad norm (pre-clip): {critic_grad_norm.item():.6f}, "
-                    f"LR: {self.critic_optimizer.param_groups[0]['lr']:.2e}"
-                )
-
-                for optimizer in self.actor_optimizers.values():
-                    optimizer.step()
-
-                with torch.no_grad():
-                    predictions = torch.stack(critic_predictions)
-                    targets = torch.stack(critic_targets)
-
-                    print("\n========== CRITIC FIT ==========")
-
-                    for i in range(self.num_agents):
-                        pred = predictions[:, i]
-                        target = targets[:, i]
-
-                        var_target = target.var(unbiased=False)
-                        var_error = (target - pred).var(unbiased=False)
-
-                        ev = 1.0 - var_error / (var_target + 1e-8)
-
-                        mse = (pred - target).pow(2).mean()
-
-                        print(
-                            f"Agent {i + 1}: "
-                            f"Prediction mean={pred.mean().item():+.5f}, "
-                            f"Prediction std={pred.std(unbiased=False).item():.5f}, "
-                            f"Target mean={target.mean().item():+.5f}, "
-                            f"Target std={target.std(unbiased=False).item():.5f}, "
-                            f"MSE={mse.item():.6f}, "
-                            f"EV={ev.item():+.4f}"
-                        )
-
-                    print("================================\n")
-
-        # Finish update
-        self.transitions.clear()
-        self.training_updates += 1
-
-        self.critic.train()
-
-        for agent in self.agents.values():
-            agent.policy.train()
-            agent.hidden = None
-
-    def setEvalMode(self):
-        self.eval_mode = True
-        self.critic.eval()
-        for agent in self.agents.values():
-            agent.policy.eval()
-
-
-    def setTrainMode(self):
-        self.eval_mode = False
-        self.critic.train()
-        for agent in self.agents.values():
-            agent.policy.train()
-
-
-    def end_episode(self, agent_index):
-        """
-        Register one agent's episode completion.
-
-        Commit the final joint transition with done=1 only after every
-        agent has completed the episode.
-        """
-
-        agent_index = int(agent_index)
-
-        if not 0 <= agent_index < self.num_agents:
-            raise ValueError(f"Invalid agent index: {agent_index}")
-
-        if agent_index in self.ending_agents:
-            raise RuntimeError(
-                f"Agent {agent_index} ended the same episode more than once."
+        self.update_count += 1
+        if self.update_count % 10 == 0:
+            print(
+                f"[MAPPO] Update {self.update_count} | "
+                f"Critic loss="
+                f"{critic_loss_total / max(1, self.num_epochs):.6f} | "
+                f"Mean value={old_values.mean().item():.4f} | "
+                f"Mean return={returns.mean().item():.4f}"
             )
 
-        self.ending_agents.add(agent_index)
+        # Clear joint rollout
+        for agent in self.agents:
+            agent._clear_rollout()
 
-        # Wait until every agent reaches the episode boundary.
-        if len(self.ending_agents) < self.num_agents:
-            return
-
-        if len(self.ending_agents) != self.num_agents:
-            raise RuntimeError("Invalid episode synchronization state.")
-
-        # No agent should be halfway through submitting a joint decision.
-        if self.pending_actions:
-            raise RuntimeError(
-                "Cannot finish MAPPO episode: a joint decision is incomplete. "
-                f"Pending agents: {sorted(self.pending_actions.keys())}"
-            )
-
-        if not self.eval_mode:
-
-            # Commit the final transition.
-            if self.previous_pending is not None:
-                self.transitions.append({
-                    "actor_data": self.previous_pending,
-                    "rewards": torch.tensor(
-                        self.interval_rewards.copy(),
-                        dtype=torch.float32
-                    ),
-                    "done": torch.ones(
-                        self.num_agents,
-                        dtype=torch.float32
-                    )
-                })
-
-            elif np.any(self.interval_rewards != 0.0):
-                raise RuntimeError(
-                    "Episode ended with accumulated rewards but no pending "
-                    "joint transition."
-                )
-
-            # Clear the completed episode's pending transition state.
-            self.previous_pending = None
-            self.interval_rewards.fill(0.0)
-
-            # Flush any remaining transitions, even if the rollout is shorter
-            # than rollout_length. The final transition has done=1.
-            if self.transitions:
-                self.update()
-
-        else:
-            # Evaluation should not modify the training rollout.
-            self.previous_pending = None
-            self.interval_rewards.fill(0.0)
-            self.pending_actions.clear()
-
-        # Release the episode synchronization barrier.
-        self.ending_agents.clear()
+    def discard_rollouts(self):
+        for agent in self.agents:
+            agent._clear_rollout()
 
     def save(self, path):
-        torch.save({
-            "num_agents": self.num_agents,
-            "observation_size": self.observationSize,
-            "critic": self.critic.state_dict(),
-            "actors": {str(i): self.agents[i].policy.state_dict()
-                       for i in range(self.num_agents)},
-            "training_updates": self.training_updates
-        }, path)
+        torch.save(
+            {
+                "critic_state_dict": self.critic.state_dict(),
+                "optimizer_state_dict": self.optimizer.state_dict(),
+                "update_count": self.update_count,
+                "rng_state": self.rng.get_state()
+            },
+            path
+        )
 
-    def load(self, path, map_location=None):
-        state = torch.load(path, map_location=map_location or self.device,
-                           weights_only=False)
-        if state["num_agents"] != self.num_agents or state["observation_size"] != self.observationSize:
-            raise ValueError("MAPPO checkpoint dimensions do not match this team.")
-        self.critic.load_state_dict(state["critic"])
-        for i in range(self.num_agents):
-            self.agents[i].policy.load_state_dict(state["actors"][str(i)])
-        self.training_updates = int(state.get("training_updates", 0))
+    def load(self, path, map_location="cpu"):
+        checkpoint = torch.load(
+            path,
+            map_location=map_location
+        )
+        self.critic.load_state_dict(checkpoint["critic_state_dict"])
+        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        self.update_count = checkpoint.get("update_count", 0)
 
+        if "rng_state" in checkpoint:
+            self.rng.set_state(checkpoint["rng_state"])
+
+# MAPPO AGENT
 class MAPPOAgent(CognitiveAgent):
     def __init__(
         self,
@@ -1255,17 +646,29 @@ class MAPPOAgent(CognitiveAgent):
         cpiLen=256,
         iterationsPerPulse=20,
         observationCenterCount=4,
+        policy=None,
+        coordinator=None,
         device="cpu",
-        spectrum_dim=26,
-        lstm_hidden=64,
+        gamma=0.9617,
+        lam=0.9166,
+        clip_eps=0.28,
+        lr=1.25e-4,
+        lr_decay=True,
+        lr_decay_steps=2000,
+        lr_min=1e-5,
+        batch_size=16,
+        bptt_chunk=32,
+        num_epochs=10,
+        entropy_coef=0.02978,
+        entropy_decay=0.995,
+        entropy_min=0.002,
+        horizon=1024,
         seed=None,
         startIndex=0,
         binSize=10.24,
         startingFrequency=2400,
         pulsesPerAction=1,
-        fullObservation=False,
-        coordinator=None,
-        agent_index=0,
+        fullObservation=False
     ):
         super().__init__(
             currentAction=currentAction,
@@ -1277,57 +680,118 @@ class MAPPOAgent(CognitiveAgent):
             binSize=binSize,
             startingFrequency=startingFrequency,
             pulsesPerAction=pulsesPerAction,
-            fullObservation=fullObservation,
+            fullObservation=fullObservation
         )
 
         if coordinator is None:
             raise ValueError("MAPPOAgent requires a shared MAPPOCoordinator.")
 
-        self.agent_index = int(agent_index)
         self.coordinator = coordinator
-        self.trainer = coordinator
-
         self.device = torch.device(device)
-        self.observationSize = int(observationSize)
-        self.fftSize = int(fftSize)
-        self.fullObservation = bool(fullObservation)
 
-        self.policy = RecurrentMAPPOActor(
-            observationSize=self.observationSize,
-            spectrum_dim=spectrum_dim,
-            lstm_hidden=lstm_hidden,
-            action_dim=(
-                2 if self.fullObservation
-                else 2 + observationCenterCount
-            ),
-            num_heads=3,
-            num_snapshots=iterationsPerPulse,
-            fullObservation=self.fullObservation,
-        ).to(self.device)
+        self.torchRng = torch.Generator(device=device)
 
-        # Actor-local recurrent state.
+        if seed is not None:
+            self.torchRng.manual_seed(seed)
+
+        action_dim = (
+            2 if fullObservation
+            else 2 + observationCenterCount
+        )
+
+        if policy is None:
+            if seed is None:
+                self.actor = RecurrentSpectrumMAPPO(
+                    device=device,
+                    observationSize=observationSize,
+                    action_dim=action_dim,
+                    num_snapshots=(
+                        iterationsPerPulse * pulsesPerAction
+                    ),
+                    fullObservation=fullObservation
+                )
+            else:
+                state = torch.random.get_rng_state()
+                torch.manual_seed(seed)
+                self.actor = RecurrentSpectrumMAPPO(
+                    device=device,
+                    observationSize=observationSize,
+                    action_dim=action_dim,
+                    num_snapshots=(iterationsPerPulse * pulsesPerAction),
+                    fullObservation=fullObservation
+                )
+
+                torch.random.set_rng_state(state)
+        else:
+            self.actor = policy.to(device)
+
+        self.observationSize = observationSize
+        self.fullObservation = fullObservation
+
+        self.gamma = gamma
+        self.lam = lam
+        self.clip_eps = clip_eps
+
+        self.num_epochs = num_epochs
+        self.batch_size = batch_size
+        self.bptt_chunk = bptt_chunk
+
+        self.entropy_coef = entropy_coef
+        self.entropy_decay = entropy_decay
+        self.entropy_min = entropy_min
+
+        self.horizon = horizon
+
+        self.base_lr = lr
+        self.lr_min = lr_min
+        self.lr_decay = lr_decay
+
+        # Independent actor optimizer
+        self.optimizer = torch.optim.Adam(
+            self.actor.parameters(),
+            lr=lr
+        )
+
+        if lr_decay:
+            self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+                self.optimizer,
+                T_max=lr_decay_steps,
+                eta_min=lr_min
+            )
+        else:
+            self.scheduler = None
+
+        # Rollout storage
+
+        self.states = []
+        self.features = []
+
+        self.raw_actions = []
+
+        self.tx_log_probs = []
+        self.obs_log_probs = []
+
+        self.rewards = []
+        self.dones = []
+
+        self.hiddens = []
         self.hidden = None
 
-        # A private generator for this actor.
-        self.torchRng = torch.Generator(device=self.device)
-        if seed is not None:
-            self.torchRng.manual_seed(int(seed))
+        self.prevActions = []
+        self.observationCenters = []
+        self.cpiIndices = []
 
-        # MAPPO rollout state. No PPO buffers.
-        self._mappo_pending_pulses = []
-        self._pending = None
+        self.txDecisionFlags = []
+
+        self.action_count = 0
+        self.episode_count = 0
 
         self.eval_mode = False
-        self.action_count = 0
+        self.episode_active = False
 
-        # Keep any diagnostics configuration/initialization that your
-        # current PPOAgent constructor was providing.
-        # For example: self.log_every = ...
-
-        self.coordinator.register(self)
-
-        self.action_count = 0
+        self.next_log_action = 5000
         self.log_every = 5000
+
         self._diag = {
             "tx_mu": [],
             "tx_std": [],
@@ -1337,66 +801,25 @@ class MAPPOAgent(CognitiveAgent):
             "obs_action": [],
             "value": [],
             "tx_log_prob": [],
-            "obs_log_prob": [],
+            "obs_log_prob": []
         }
 
-    def setEvalMode(self):
-        self.eval_mode = True
-        self.policy.eval()
+        # Register with shared coordinator
+        self.coordinator.register(self)
+
+    # ACTION SELECTION
+    def resetHidden(self):
         self.hidden = None
-        self.coordinator.setEvalMode()
 
-
-    def setTrainMode(self):
-        self.eval_mode = False
-        self.policy.train()
-        self.hidden = None
-        self.coordinator.setTrainMode()
-
-
-    def beginEpisode(self):
-        # Preserve CognitiveAgent's environment/observation reset behavior.
-        super().beginEpisode()
-
-        self.hidden = None
-        self._mappo_pending_pulses.clear()
-        self._pending = None
-        self.interval_reward = 0.0
-
-
-    def endEpisode(self):
-        # The coordinator must see every agent's episode boundary before it
-        # commits the final joint transition.
-        self.coordinator.end_episode(self.agent_index)
-
-        self.hidden = None
-        self._mappo_pending_pulses.clear()
-        self._pending = None
-
-    @torch.no_grad()
-    def selectAction(self, eval_mode=False, obs_only=False):
-        # Local observation
-        state_seq = self._get_observation_sequence().unsqueeze(0)
-        num_snapshots = state_seq.shape[1]
-
-        if not self.fullObservation:
-            observationCenters = self.getObservationCenters(num_snapshots)
-            observationCenters = torch.as_tensor(
-                observationCenters,
-                dtype=torch.float32,
-                device=self.device
-            ).view(1, 1, num_snapshots, 1)
-        else:
-            observationCenters = None
-
-        # Previous action
+    def _get_previous_action(self):
         if self.currentAction is not None:
             prev_action = [
                 self.currentAction[0] / self.fftSize,
-                self.currentAction[1] / self.fftSize,
+                self.currentAction[1] / self.fftSize
             ]
+
             if not self.fullObservation:
-                prev_action.extend(float(x) for x in self.currentObservationCenters)
+                prev_action.extend(self.currentObservationCenters)
         else:
             action_dim = (
                 2 if self.fullObservation
@@ -1404,525 +827,704 @@ class MAPPOAgent(CognitiveAgent):
             )
             prev_action = [0.0] * action_dim
 
-        prev_action_tensor = torch.as_tensor(
+        return torch.tensor(
             prev_action,
             dtype=torch.float32,
             device=self.device
         ).view(1, 1, -1)
 
-        # CPI input
-        i_pulse_tensor = torch.tensor(
+    def _get_observation_centers_tensor(self, num_snapshots):
+        if self.fullObservation:
+            return None
+
+        return torch.tensor(
+            self.getObservationCenters(num_snapshots),
+            dtype=torch.float32,
+            device=self.device
+        ).view(1, 1, num_snapshots, 1)
+
+    def _get_cpi_tensor(self):
+        return torch.tensor(
             1.0 if self.cpiIndex == 0 else 0.0,
             dtype=torch.float32,
             device=self.device
         ).view(1, 1, 1)
 
-        # Save hidden state BEFORE the forward pass.
-        hidden_in = None if self.hidden is None else (
-            self.hidden[0].detach().clone(),
-            self.hidden[1].detach().clone()
-        )
+    @torch.no_grad()
+    def selectAction(self, eval_mode=False, obs_only=False):
 
-        # Policy forward pass
-        self.policy.eval() if self.eval_mode else self.policy.train()
+        state_seq_np = np.stack(self.lastPulseStates)
 
-        
-        policy_output = self.policy(
-            state_seq.unsqueeze(1),
+        num_snapshots = len(state_seq_np)
+
+        state_tensor = torch.as_tensor(
+            state_seq_np,
+            dtype=torch.float32,
+            device=self.device
+        ).unsqueeze(0).unsqueeze(0)
+
+        observationCentersTensor = (self._get_observation_centers_tensor(num_snapshots))
+        prev_action_tensor = self._get_previous_action()
+        i_pulse_tensor = self._get_cpi_tensor()
+
+        # Save pre-action hidden state for BPTT
+        if not eval_mode:
+            self.hiddens.append(
+                None if self.hidden is None else (
+                    self.hidden[0].detach().clone(),
+                    self.hidden[1].detach().clone()
+                )
+            )
+
+            self.prevActions.append(prev_action_tensor.detach())
+            self.cpiIndices.append(i_pulse_tensor.detach())
+
+            if not self.fullObservation:
+                self.observationCenters.append(observationCentersTensor.detach())
+
+            self.txDecisionFlags.append(not obs_only)
+
+        # Actor forward
+        output = self.actor(
+            state_tensor,
             prev_action_tensor,
-            observationCenters,
+            observationCentersTensor,
             i_pulse_tensor,
             self.hidden
         )
 
         if self.fullObservation:
-            tx_mu, tx_log_std, actor_feature, new_hidden = policy_output
-            obs_mu = obs_log_std = None
+            (
+                tx_mu,
+                tx_log_std,
+                recurrent_features,
+                new_hidden
+            ) = output
         else:
             (
                 tx_mu,
                 tx_log_std,
                 obs_mu,
-                obs_log_std, 
-                actor_feature,
+                obs_log_std,
+                recurrent_features,
                 new_hidden
-            ) = policy_output
+            ) = output
 
-        self.hidden = (
-            new_hidden[0].detach(),
-            new_hidden[1].detach()
-        )
+        self.hidden = (new_hidden[0].detach(), new_hidden[1].detach())
 
-        # This actor has one decision timestep per call.
+        # Last recurrent output
         tx_mu = tx_mu[:, -1]
-        tx_log_std = tx_log_std[:, -1]
 
-        # Observation-center policy
-        obs_raw_action = None
-        obs_action = None
-        obs_log_prob = None
+        tx_log_std = torch.clamp(tx_log_std[:, -1], -3, 0)
 
+        feature = recurrent_features[:, -1].detach()
+
+        # Observation action
         if not self.fullObservation:
             obs_mu = obs_mu[:, -1]
-            obs_log_std = obs_log_std[:, -1]
+            obs_log_std = torch.clamp(obs_log_std[:, -1], -3, 0)
             obs_std = obs_log_std.exp()
 
-            if self.eval_mode:
+            if eval_mode:
                 obs_raw_action = obs_mu
+                obs_dist = None
             else:
-                obs_raw_action = (
-                    obs_mu
-                    + obs_std * torch.randn(
-                        obs_mu.shape,
-                        dtype=obs_mu.dtype,
-                        device=obs_mu.device,
-                        generator=self.torchRng
-                    )
-                )
+                obs_dist = NormalWithRNG(obs_mu, obs_std)
+                obs_raw_action = obs_dist.sample(rng=self.torchRng)
 
-            obs_dist = NormalWithRNG(obs_mu, obs_std)
             obs_action = torch.tanh(obs_raw_action)
+            offsets = obs_action[0]
+            self.currentObservationCenters = [o.item() for o in offsets]
+        else:
+            obs_raw_action = None
+            obs_action = None
+            obs_dist = None
 
-            if not self.eval_mode:
-                obs_log_prob = (
-                    obs_dist.log_prob(obs_raw_action)
-                    - torch.log(
-                        1.0 - obs_action.square() + 1e-6
-                    )
-                ).sum(dim=-1)
+        # TX action
 
-            self.currentObservationCenters = [x.item() for x in obs_action[0]]
+        tx_dist = None
 
-        # Transmission policy
-        tx_raw_action = None
-        tx_action = None
-        tx_log_prob = None
+        if eval_mode:
+            tx_raw_action = (None if obs_only else tx_mu)
+        else:
+            if not obs_only:
+                tx_std = tx_log_std.exp()
+                tx_dist = NormalWithRNG(tx_mu, tx_std)
+                tx_raw_action = tx_dist.sample(rng=self.torchRng)
+            else:
+                tx_raw_action = None
+
+        # Convert action
 
         if not obs_only:
-            tx_std = tx_log_std.exp()
-            tx_dist = NormalWithRNG(tx_mu, tx_std)
-
-            if self.eval_mode:
-                tx_raw_action = tx_mu
-            else:
-                tx_raw_action = (
-                    tx_mu
-                    + tx_std * torch.randn(
-                        tx_mu.shape,
-                        dtype=tx_mu.dtype,
-                        device=tx_mu.device,
-                        generator=self.torchRng
-                    )
-                )
-
-            # Both center and bandwidth are normalized to [-1, 1].
             tx_action = torch.tanh(tx_raw_action)
-
-            if not self.eval_mode:
-                tx_log_prob = (
-                    tx_dist.log_prob(tx_raw_action)
-                    - torch.log(
-                        1.0 - tx_action.square() + 1e-6
-                    )
-                ).sum(dim=-1)
-
             center = tx_action[0, 0].item()
-
-            bandwidth = (tx_action[0, 1].item() + 1.0) / 2.0
-
-            self.currentAction = self.continuous_action_to_interval(
+            bandwidth = (tx_action[0, 1].item() + 1) / 2
+            start, stop = self.continuous_action_to_interval(
                 center=center,
                 bandwidth=bandwidth,
-                bandwidthMin=102,
-                bandwidthMax=self.fftSize
+                bandwidthMax=1024
             )
+            self.currentAction = (start, stop)
 
-        # Diagnostics
-        self._record_policy_diagnostics(
-            tx_mu=tx_mu,
-            tx_log_std=tx_log_std,
-            tx_action=tx_action,
-            obs_mu=obs_mu,
-            obs_log_std=obs_log_std,
-            obs_action=obs_action,
-            value=None
-        )
+        # Rollout storage
+        if not eval_mode:
+            self.states.append(state_tensor.squeeze(0).detach())
+            self.features.append(feature)
 
-        # MAPPO rollout storage
-        if not self.eval_mode:
-            pulse_record = {
-                "obs": state_seq.detach().cpu(),
-                "prev_action": prev_action_tensor.detach().cpu(),
-                "observation_centers": (
-                    observationCenters.detach().cpu()
-                    if observationCenters is not None else None
-                ),
-                "cpi": i_pulse_tensor.detach().cpu(),
+            # Observation log probability
+            if not self.fullObservation:
+                obs_log_prob = obs_dist.log_prob(obs_raw_action).sum(dim=-1)
+                obs_log_prob -= torch.log(1.0 - obs_action.pow(2) + 1e-6).sum(dim=-1)
+                self.obs_log_probs.append(obs_log_prob.detach())
+            else:
+                self.obs_log_probs.append(torch.zeros(1, device=self.device))
 
-                # Initial hidden state for recurrent training.
-                "hidden": (
-                    tuple(x.detach().cpu() for x in hidden_in)
-                    if hidden_in is not None else None
-                ),
+            # TX log probability
+            if not obs_only:
+                tx_log_prob = tx_dist.log_prob(tx_raw_action).sum(dim=-1)
+                tx_log_prob -= torch.log(
+                    1.0 - torch.tanh(tx_raw_action).pow(2) + 1e-6
+                ).sum(dim=-1)
 
-                "actor_feature": actor_feature.detach().cpu(),
+                self.tx_log_probs.append(tx_log_prob.detach())
+                stored_action = tx_raw_action
+            else:
+                self.tx_log_probs.append(torch.zeros(1, device=self.device))
+                stored_action = torch.zeros(
+                    (1, 2),
+                    dtype=torch.float32,
+                    device=self.device
+                )
 
-                # Transmission action and its old log probability.
-                "tx_raw_action": (
-                    tx_raw_action.detach().cpu()
-                    if tx_raw_action is not None else None
-                ),
-                "tx_log_prob": (
-                    tx_log_prob.detach().cpu()
-                    if tx_log_prob is not None else None
-                ),
+            if not self.fullObservation:
+                stored_action = torch.cat(
+                    [stored_action, obs_raw_action],
+                    dim=-1
+                )
 
-                # Observation-center action and its old log probability.
-                "obs_raw_action": (
-                    obs_raw_action.detach().cpu()
-                    if obs_raw_action is not None else None
-                ),
-                "obs_log_prob": (
-                    obs_log_prob.detach().cpu()
-                    if obs_log_prob is not None else None
-                ),
-
-                "obs_only": bool(obs_only)
-            }
-            self._mappo_pending_pulses.append(pulse_record)
+            self.raw_actions.append(stored_action.detach())
 
         self.action_count += 1
 
-        if self.action_count % self.log_every == 0:
-            self._flush_policy_diagnostics()
-
         return self.currentAction
 
-    def _get_observation_sequence(self):
-        states = np.stack(self.lastPulseStates).astype(np.float32)
+    # BOOTSTRAP
+    @torch.no_grad()
+    def _get_bootstrap_feature(self):
+        state_seq_np = np.stack(self.lastPulseStates)
+        num_snapshots = len(state_seq_np)
 
-        return torch.as_tensor(
-            states,
+        state_tensor = torch.as_tensor(
+            state_seq_np,
             dtype=torch.float32,
             device=self.device
+        ).unsqueeze(0).unsqueeze(0)
+
+        observation_centers = (self._get_observation_centers_tensor(num_snapshots))
+        prev_action = self._get_previous_action()
+        cpi_indices = self._get_cpi_tensor()
+
+        output = self.actor(
+            state_tensor,
+            prev_action,
+            observation_centers,
+            cpi_indices,
+            self.hidden
         )
 
-    def store_reward(self, reward, done=False):
-        self.interval_reward += float(reward)
-        self.coordinator.add_reward(self.agent_index, reward)
+        if self.fullObservation:
+            feature = output[2]
+        else:
+            feature = output[4]
 
+        return feature[:, -1].squeeze(0)
+
+    # REWARD STORAGE
+    def store_reward(self, reward, done=False):
+        self.rewards.append(float(reward))
+        self.dones.append(bool(done))
         if done:
-            self.hidden = None
+            self.resetHidden()
 
     def storeAndUpdate(self, done=False):
-        if (self.eval_mode 
-                or not (len(self.allRewards) > 0 
-                    and len(self.actionRewards) == 0 
-                    and len(self.pulseRewards) == 0)):
+        if self.eval_mode:
             return
-        
-        self.store_reward(reward=self.allRewards[-1], done=done)
 
-        # Only a genuine transmission decision completes a joint decision.
-        self._pending = list(self._mappo_pending_pulses)
-        try:
-            self.coordinator.joint_decision(self)
-        finally:
-            self._mappo_pending_pulses.clear()
-            self._pending = None
+        if not (
+            len(self.allRewards) > 0
+            and len(self.actionRewards) == 0
+            and len(self.pulseRewards) == 0
+        ):
+            return
 
-    def update(self):
-        if not self.eval_mode:
-            self.coordinator.update()
+        if len(self.rewards) >= len(self.states):
+            return
 
-    def save(self, path): 
-        pass
-
-    def load(self, path, map_location=None):
-        pass
-
-    def _record_policy_diagnostics(
-        self,
-        tx_mu=None,
-        tx_log_std=None,
-        tx_action=None,
-        obs_mu=None,
-        obs_log_std=None,
-        obs_action=None,
-        value=None,
-        tx_log_prob=None,
-        obs_log_prob=None,
-    ):
-        """
-        Accumulate lightweight policy diagnostics.
-
-        Everything is detached and moved to CPU so diagnostics do not
-        retain computation graphs or consume GPU memory.
-        """
-
-        def record(name, x):
-            if x is None:
-                return
-
-            if torch.is_tensor(x):
-                x = x.detach().float().cpu()
-                self._diag[name].append(x.reshape(-1))
-
-        record("tx_mu", tx_mu)
-        record("tx_std", tx_log_std.exp() if tx_log_std is not None else None)
-        record("tx_action", tx_action)
-
-        record("obs_mu", obs_mu)
-        record("obs_std", obs_log_std.exp() if obs_log_std is not None else None)
-        record("obs_action", obs_action)
-
-        record("value", value)
-        record("tx_log_prob", tx_log_prob)
-        record("obs_log_prob", obs_log_prob)
-
-
-    def _flush_policy_diagnostics(self):
-        """
-        Print accumulated policy statistics and reset the diagnostic buffer.
-        """
-
-        def stats(name):
-            values = self._diag[name]
-
-            if not values:
-                return None
-
-            x = torch.cat(values)
-            return {
-                "mean": x.mean().item(),
-                "std": x.std(unbiased=False).item(),
-                "min": x.min().item(),
-                "max": x.max().item(),
-            }
-
-        print("\n" + "=" * 80)
-        print(f"PPO diagnostics @ {self.action_count:,} actions")
-        print("=" * 80)
-
-        # TX policy
-        tx_mu = stats("tx_mu")
-        tx_std = stats("tx_std")
-        tx_action = stats("tx_action")
-
-        if tx_mu:
-            print(
-                "TX mu       "
-                f"mean={tx_mu['mean']:+.4f} "
-                f"std={tx_mu['std']:.4f} "
-                f"range=[{tx_mu['min']:+.4f}, {tx_mu['max']:+.4f}]"
-            )
-
-        if tx_std:
-            print(
-                "TX std      "
-                f"mean={tx_std['mean']:.4f} "
-                f"std={tx_std['std']:.4f} "
-                f"range=[{tx_std['min']:.4f}, {tx_std['max']:.4f}]"
-            )
-
-        if tx_action:
-            saturation = None
-
-            values = torch.cat(self._diag["tx_action"])
-            saturation = ((values.abs() > 0.95).float().mean().item())
-
-            print(
-                "TX action   "
-                f"mean={tx_action['mean']:+.4f} "
-                f"std={tx_action['std']:.4f} "
-                f"range=[{tx_action['min']:+.4f}, {tx_action['max']:+.4f}] "
-                f"sat>0.95={100*saturation:.2f}%"
-            )
-
-        # Observation policy
-        if not self.fullObservation:
-
-            obs_mu = stats("obs_mu")
-            obs_std = stats("obs_std")
-            obs_action = stats("obs_action")
-
-            if obs_mu:
-                print(
-                    "OBS mu      "
-                    f"mean={obs_mu['mean']:+.4f} "
-                    f"std={obs_mu['std']:.4f} "
-                    f"range=[{obs_mu['min']:+.4f}, {obs_mu['max']:+.4f}]"
-                )
-
-            if obs_std:
-                print(
-                    "OBS std     "
-                    f"mean={obs_std['mean']:.4f} "
-                    f"std={obs_std['std']:.4f} "
-                    f"range=[{obs_std['min']:.4f}, {obs_std['max']:.4f}]"
-                )
-
-            if obs_action:
-                values = torch.cat(self._diag["obs_action"])
-
-                saturation = (
-                    (values.abs() > 0.95).float().mean().item()
-                )
-
-                print(
-                    "OBS action  "
-                    f"mean={obs_action['mean']:+.4f} "
-                    f"std={obs_action['std']:.4f} "
-                    f"range=[{obs_action['min']:+.4f}, {obs_action['max']:+.4f}] "
-                    f"sat>0.95={100*saturation:.2f}%"
-                )
-
-        # Critic
-        value = stats("value")
-
-        if value:
-            print(
-                "Value       "
-                f"mean={value['mean']:+.4f} "
-                f"std={value['std']:.4f} "
-                f"range=[{value['min']:+.4f}, {value['max']:+.4f}]"
-            )
-
-        # ------------------------------------------------
-        # Log probabilities
-        # ------------------------------------------------
-
-        tx_lp = stats("tx_log_prob")
-
-        if tx_lp:
-            print(
-                "TX log_prob "
-                f"mean={tx_lp['mean']:+.4f} "
-                f"std={tx_lp['std']:.4f}"
-            )
-
-        obs_lp = stats("obs_log_prob")
-
-        if obs_lp:
-            print(
-                "OBS log_prob"
-                f" mean={obs_lp['mean']:+.4f} "
-                f"std={obs_lp['std']:.4f}"
-            )
-
-        # Optimizer state
-        lr = self.coordinator.actor_optimizers[self.agent_index].param_groups[0]["lr"]
-
-        print(
-            f"LR={lr:.3e} "
+        self.store_reward(
+            reward=self.allRewards[-1],
+            done=done
         )
 
-        print("=" * 80 + "\n")
+        # The shared coordinator handles joint updates.
+        self.coordinator.update_if_ready()
 
-        # Reset
-        for key in self._diag:
-            self._diag[key].clear()
+    # ACTOR PPO UPDATE
+    def _chunk_initial_hidden(
+        self,
+        usable,
+        seq_len,
+        device
+    ):
+        num_seq = usable // seq_len
+        hidden_size = self.actor.lstm.hidden_size
+        num_layers = self.actor.lstm.num_layers
 
-    def _record_update_diag(self, name, value):
-        if value is None:
+        h0 = []
+        c0 = []
+
+        for sequence_index in range(num_seq):
+            rollout_index = sequence_index * seq_len
+            stored_hidden = self.hiddens[rollout_index]
+
+            if stored_hidden is None:
+                h = torch.zeros(
+                    num_layers,
+                    1,
+                    hidden_size,
+                    device=device
+                )
+                c = torch.zeros(
+                    num_layers,
+                    1,
+                    hidden_size,
+                    device=device
+                )
+            else:
+                h, c = stored_hidden
+                h = h.detach().to(device)
+                c = c.detach().to(device)
+
+            h0.append(h)
+            c0.append(c)
+
+        return (
+            torch.cat(h0, dim=1),
+            torch.cat(c0, dim=1)
+        )
+
+    def _update_actor(self, advantages, returns):
+        device = self.device
+
+        H = len(self.rewards)
+        seq_len = self.bptt_chunk
+        num_seq = H // seq_len
+
+        if num_seq == 0:
             return
 
-        if torch.is_tensor(value):
-            value = value.detach().float().cpu()
+        usable = num_seq * seq_len
 
-        self._update_diag[name].append(value)
+        # Stack data
+        states = torch.cat(self.states, dim=0).to(device)
+        actions = torch.cat(self.raw_actions, dim=0).to(device)
+        prev_actions = torch.cat(self.prevActions, dim=0).squeeze(1).to(device)
+        cpi_indices = torch.cat(self.cpiIndices, dim=0).squeeze(1).to(device)
+        old_tx_log_probs = torch.cat(self.tx_log_probs, dim=0).to(device)
+        old_obs_log_probs = torch.cat(self.obs_log_probs, dim=0).to(device)
 
+        tx_flags = torch.tensor(
+            self.txDecisionFlags,
+            dtype=torch.bool,
+            device=device
+        )
 
-    def _update_diag_stats(self, name):
-        values = self._update_diag[name]
+        if not self.fullObservation:
+            observation_centers = torch.cat(
+                self.observationCenters,
+                dim=0
+            ).to(device)
+        else:
+            observation_centers = None
 
-        if not values:
-            return None
+        # Truncate
+        states = states[:usable]
+        actions = actions[:usable]
+        prev_actions = prev_actions[:usable]
+        cpi_indices = cpi_indices[:usable]
+        old_tx_log_probs = old_tx_log_probs[:usable]
+        old_obs_log_probs = old_obs_log_probs[:usable]
+        advantages = advantages[:usable]
+        returns = returns[:usable]
+        tx_flags = tx_flags[:usable]
 
-        tensors = []
+        if not self.fullObservation:
+            observation_centers = observation_centers[:usable]
 
-        for value in values:
-            if torch.is_tensor(value):
-                tensors.append(value.reshape(-1))
-            else:
-                tensors.append(
-                    torch.tensor([value], dtype=torch.float32)
+        # Reshape into recurrent sequences
+        states = states.reshape(
+            num_seq,
+            seq_len,
+            *states.shape[1:]
+        )
+
+        actions = actions.reshape(
+            num_seq,
+            seq_len,
+            -1
+        )
+
+        prev_actions = prev_actions.reshape(
+            num_seq,
+            seq_len,
+            -1
+        )
+
+        cpi_indices = cpi_indices.reshape(
+            num_seq,
+            seq_len,
+            -1
+        )
+
+        old_tx_log_probs = old_tx_log_probs.reshape(
+            num_seq,
+            seq_len
+        )
+
+        old_obs_log_probs = old_obs_log_probs.reshape(
+            num_seq,
+            seq_len
+        )
+
+        advantages = advantages.reshape(
+            num_seq,
+            seq_len
+        )
+
+        tx_flags = tx_flags.reshape(
+            num_seq,
+            seq_len
+        )
+
+        if not self.fullObservation:
+            observation_centers = observation_centers.reshape(
+                num_seq,
+                seq_len,
+                *observation_centers.shape[1:]
+            )
+
+        initial_hidden = self._chunk_initial_hidden(
+            usable,
+            seq_len,
+            device
+        )
+
+        tx_actions = actions[:, :, :2]
+
+        if not self.fullObservation:
+            obs_actions = actions[:, :, 2:]
+
+        # PPO optimization
+        for _ in range(self.num_epochs):
+            permutation = torch.randperm(
+                num_seq,
+                device=device
+            )
+
+            for start in range(
+                0,
+                num_seq,
+                self.batch_size
+            ):
+                idx = permutation[start:start + self.batch_size]
+                state_batch = states[idx]
+                prev_batch = prev_actions[idx]
+                cpi_batch = cpi_indices[idx]
+                tx_action_batch = tx_actions[idx]
+                old_tx_batch = old_tx_log_probs[idx]
+                old_obs_batch = old_obs_log_probs[idx]
+                adv_batch = advantages[idx]
+                tx_mask = tx_flags[idx]
+
+                if not self.fullObservation:
+                    obs_action_batch = obs_actions[idx]
+                    obs_centers_batch = observation_centers[idx]
+                else:
+                    obs_centers_batch = None
+
+                hidden_batch = (
+                    initial_hidden[0][:, idx, :].contiguous(),
+                    initial_hidden[1][:, idx, :].contiguous()
                 )
 
-        x = torch.cat(tensors)
+                # Actor forward
+                output = self.actor(
+                    state_batch,
+                    prev_batch,
+                    obs_centers_batch,
+                    cpi_batch,
+                    hidden_batch
+                )
 
-        return {
-            "mean": x.mean().item(),
-            "std": x.std(unbiased=False).item(),
-            "min": x.min().item(),
-            "max": x.max().item(),
+                if self.fullObservation:
+                    (tx_mu, tx_log_std, _, _) = output
+                else:
+                    (tx_mu, tx_log_std, obs_mu, obs_log_std, _, _) = output
+
+                # TX policy
+                tx_log_std = torch.clamp(tx_log_std, -3, 0)
+                tx_dist = NormalWithRNG(tx_mu, tx_log_std.exp())
+                new_tx_log_prob = tx_dist.log_prob(tx_action_batch).sum(dim=-1)
+                tx_tanh_action = torch.tanh(tx_action_batch)
+                new_tx_log_prob -= torch.log(1.0 - tx_tanh_action.pow(2) + 1e-6).sum(dim=-1)
+                tx_ratio = torch.exp(new_tx_log_prob - old_tx_batch)
+                tx_surr1 = tx_ratio * adv_batch
+
+                tx_surr2 = torch.clamp(
+                    tx_ratio,
+                    1.0 - self.clip_eps,
+                    1.0 + self.clip_eps
+                ) * adv_batch
+
+                tx_loss_per_step = -torch.min(
+                    tx_surr1,
+                    tx_surr2
+                )
+
+                if tx_mask.any():
+                    tx_loss = tx_loss_per_step[tx_mask].mean()
+                    tx_entropy = tx_dist.entropy().sum(dim=-1)[tx_mask].mean()
+                else:
+                    tx_loss = tx_loss_per_step.sum() * 0.0
+                    tx_entropy = tx_loss * 0.0
+
+                # Observation policy
+                if not self.fullObservation:
+                    obs_log_std = torch.clamp(obs_log_std, -3, 0)
+                    obs_dist = NormalWithRNG(obs_mu, obs_log_std.exp())
+                    new_obs_log_prob = obs_dist.log_prob(obs_action_batch).sum(dim=-1)
+                    obs_tanh_action = torch.tanh(obs_action_batch)
+
+                    new_obs_log_prob -= torch.log(
+                        1.0 - obs_tanh_action.pow(2) + 1e-6
+                    ).sum(dim=-1)
+
+                    obs_ratio = torch.exp(new_obs_log_prob - old_obs_batch)
+                    obs_surr1 = obs_ratio * adv_batch
+                    obs_surr2 = torch.clamp(
+                        obs_ratio,
+                        1.0 - self.clip_eps,
+                        1.0 + self.clip_eps
+                    ) * adv_batch
+
+                    obs_loss = -torch.min(
+                        obs_surr1,
+                        obs_surr2
+                    ).mean()
+
+                    obs_entropy = obs_dist.entropy().sum(dim=-1).mean()
+                else:
+                    obs_loss = tx_loss * 0.0
+                    obs_entropy = tx_loss * 0.0
+
+                # Actor loss
+                entropy = tx_entropy + obs_entropy
+
+                loss = (
+                    tx_loss
+                    + obs_loss
+                    - self.entropy_coef * entropy
+                )
+
+                self.optimizer.zero_grad()
+                loss.backward()
+
+                torch.nn.utils.clip_grad_norm_(
+                    self.actor.parameters(),
+                    0.5
+                )
+
+                self.optimizer.step()
+
+        # Schedulers
+        if self.scheduler is not None:
+            self.scheduler.step()
+
+        self.entropy_coef = max(
+            self.entropy_coef * self.entropy_decay,
+            self.entropy_min
+        )
+
+    # ROLLOUT MANAGEMENT
+    def _clear_rollout(self):
+        self.states.clear()
+        self.features.clear()
+        self.raw_actions.clear()
+        self.tx_log_probs.clear()
+        self.obs_log_probs.clear()
+        self.rewards.clear()
+        self.dones.clear()
+        self.hiddens.clear()
+        self.prevActions.clear()
+        self.observationCenters.clear()
+        self.cpiIndices.clear()
+        self.txDecisionFlags.clear()
+
+    def discardIncompleteRollout(self):
+        self._clear_rollout()
+        self.resetHidden()
+
+    def setEvalMode(self):
+        self.eval_mode = True
+        self.actor.eval()
+        self.discardIncompleteRollout()
+        self.lastPulseStates.clear()
+        self.currentAction = None
+        self.currentObservationCenters = (
+            [0.0] * self.observationCenterCount
+            if not self.fullObservation
+            else []
+        )
+        self.isTransmitting = False
+
+    def setTrainMode(self):
+        self.eval_mode = False
+        self.actor.train()
+        self.discardIncompleteRollout()
+        self.lastPulseStates.clear()
+        self.currentAction = None
+        self.currentObservationCenters = (
+            [0.0] * self.observationCenterCount
+            if not self.fullObservation
+            else []
+        )
+        self.isTransmitting = False
+
+    def beginEpisode(self):
+        super().beginEpisode()
+
+        if self.episode_active:
+            raise RuntimeError("beginEpisode() called before the previous episode ended.")
+
+        self.discardIncompleteRollout()
+        self.lastPulseStates.clear()
+        self.currentAction = None
+        self.isTransmitting = False
+
+        if not self.fullObservation:
+            self.currentObservationCenters = ([0.0] * self.observationCenterCount)
+        else:
+            self.currentObservationCenters = []
+
+        self.cpiIndex = 0
+        self.episode_active = True
+
+    def endEpisode(self):
+
+        if not self.episode_active:
+            return
+
+        self.storeAndUpdate(done=True)
+
+        # Mark the final transition terminal.
+        if self.dones:
+            self.dones[-1] = True
+
+        # Do not allow an agent to discard a joint rollout
+        # while another agent is still finishing its episode.
+        if all(
+            not agent.episode_active or agent is self
+            for agent in self.coordinator.agents
+        ):
+
+            # All agents have finished (or this is the last
+            # active agent). Discard incomplete joint rollouts.
+            self.coordinator.discard_rollouts()
+
+        self.isTransmitting = False
+
+        self.currentAction = None
+
+        self.lastPulseStates.clear()
+
+        self.episode_active = False
+
+        self.episode_count += 1
+
+    # CHECKPOINTS
+    def save(self, path, save_outer_policy_only=False):
+        if save_outer_policy_only:
+            return
+        checkpoint = {
+            "actor_state_dict": self.actor.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "entropy_coef": self.entropy_coef,
+            "torch_rng_state": self.torchRng.get_state(),
+            "gamma": self.gamma,
+            "lam": self.lam,
+            "clip_eps": self.clip_eps,
+            "fftSize": self.fftSize,
+            "cpiLen": self.cpiLen,
+            "batch_size": self.batch_size,
+            "bptt_chunk": self.bptt_chunk,
+            "coordinator_critic_state_dict":
+                self.coordinator.critic.state_dict(),
+            "coordinator_optimizer_state_dict":
+                self.coordinator.optimizer.state_dict(),
+            "coordinator_update_count":
+                self.coordinator.update_count
         }
 
+        if self.scheduler is not None:
+            checkpoint["scheduler_state_dict"] = (self.scheduler.state_dict())
 
-    def _flush_update_diagnostics(self):
-        print("\n" + "=" * 90)
-        print(
-            f"PPO diagnostics @ {self.action_count:,} actions"
-        )
-        print("=" * 90)
+        torch.save(checkpoint, path)
+        
+    def load(self, path, map_location="cpu", load_outer_policy_only=False):
+        if load_outer_policy_only:
+            return
+        checkpoint = torch.load(path, map_location=map_location)
+        self.actor.load_state_dict(checkpoint["actor_state_dict"])
+        self.optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
-        def line(label, name, fmt=".5f"):
-            s = self._update_diag_stats(name)
+        if (
+            self.scheduler is not None
+            and "scheduler_state_dict" in checkpoint
+        ):
+            self.scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
-            if s is not None:
-                print(
-                    f"{label:<20} "
-                    f"mean={s['mean']:{fmt}} "
-                    f"std={s['std']:{fmt}} "
-                    f"range=[{s['min']:{fmt}}, {s['max']:{fmt}}]"
-                )
+        self.entropy_coef = checkpoint.get("entropy_coef", self.entropy_coef)
+        self.gamma = checkpoint.get("gamma", self.gamma)
+        self.lam = checkpoint.get("lam", self.lam)
+        self.clip_eps = checkpoint.get("clip_eps", self.clip_eps)
+        self.batch_size = checkpoint.get("batch_size", self.batch_size)
 
-        # GAE / returns
-        print("\n[GAE / VALUE]")
+        self.bptt_chunk = checkpoint.get("bptt_chunk", self.bptt_chunk)
 
-        line("Advantages", "advantage")
-        line("Returns", "returns")
-        line("Old values", "values")
-        line("Pred values", "value_pred")
+        if "torch_rng_state" in checkpoint:
+            self.torchRng.set_state(checkpoint["torch_rng_state"])
 
-        # TX policy
-        print("\n[TX POLICY]")
+        # Restore shared critic.
+        if "coordinator_critic_state_dict" in checkpoint:
+            self.coordinator.critic.load_state_dict(checkpoint["coordinator_critic_state_dict"])
 
-        line("mu", "tx_mu")
-        line("std", "tx_std")
-        line("entropy", "tx_entropy")
-        line("KL", "tx_kl")
-        line("clip fraction", "tx_clip_frac")
-        line("ratio", "tx_ratio")
+        if "coordinator_optimizer_state_dict" in checkpoint:
+            self.coordinator.optimizer.load_state_dict(checkpoint["coordinator_optimizer_state_dict"])
 
-        # Observation policy
-        if not self.fullObservation:
-            print("\n[OBSERVATION POLICY]")
-            line("mu", "obs_mu")
-            line("std", "obs_std")
-            line("entropy", "obs_entropy")
-            line("KL", "obs_kl")
-            line("clip fraction", "obs_clip_frac")
-            line("ratio", "obs_ratio")
+        self.coordinator.update_count = checkpoint.get("coordinator_update_count", self.coordinator.update_count)
+        saved_fft = checkpoint.get("fftSize")
+        saved_cpi = checkpoint.get("cpiLen")
 
-        # Losses
-        print("\n[LOSSES]")
-        line("TX policy loss", "tx_policy_loss")
-        line("OBS policy loss", "obs_policy_loss")
-        line("Value loss", "value_loss")
-        line("Entropy", "entropy")
-        line("Total loss", "total_loss")
-        line("Grad norm", "grad_norm")
+        if saved_fft is not None and saved_fft != self.fftSize:
+            print(
+                f"Warning: checkpoint fftSize={saved_fft} "
+                f"but current fftSize={self.fftSize}"
+            )
 
-        # Optimizer state
-        lr = self.coordinator.actor_optimizers[self.agent_index].param_groups[0]["lr"]
+        if saved_cpi is not None and saved_cpi != self.cpiLen:
+            print(
+                f"Warning: checkpoint cpiLen={saved_cpi} "
+                f"but current cpiLen={self.cpiLen}"
+            )
 
-        print("\n[OPTIMIZER]")
-        print(f"Learning rate       {lr:.6e}")
-        print("=" * 90 + "\n")
-
-        for key in self._update_diag:
-            self._update_diag[key].clear()
-
-        while self.next_log_action <= self.action_count:
-            self.next_log_action += self.log_every
+        print(f"Loaded MAPPO checkpoint from: {path}")

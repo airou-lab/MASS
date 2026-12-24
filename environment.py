@@ -23,11 +23,11 @@ from Agents.Control.StaticAgent import StaticAgent
 from Agents.Control.StaticAgent import StaticType
 from Agents.Control.HASAAAgent import HASAAAgent
 from Agents.PPO.PPOAgent import PPOAgent
-from Agents.PPO.MAPPOAgent2 import MAPPOAgent, MAPPOCoordinator
+from Agents.PPO.MAPPOAgent import MAPPOAgent, MAPPOCoordinator
 from Agents.DDRQN.DDRQNAgent import DDRQNAgent
 from Agents.Control.FixedStartAgent import FixedStartAgent
-from Agents.EvoPPO.EvoPPOAgent2 import AblatedEvoPPOAgent
-from Agents.EvoPPO.EvoPPOAgent2 import EvoPPOAgent
+from Agents.EvoPPO.EvoPPOAgent import EvoPPOAgent
+from Agents.MetaPPO.MetaPPOAgent import MetaPPOAgent
 from rewards import Rewards
 from signal_processing import SignalProcessor
 import matplotlib.pyplot as plt
@@ -549,7 +549,7 @@ class Environment:
         self.cfg.SEED += 1
         evoPpoSeed=self.cfg.SEED
         self.cfg.SEED += 1
-        ablatedEvoPpoSeed=self.cfg.SEED
+        metaPpoSeed=self.cfg.SEED
         self.cfg.SEED += 1
         mappoSeed=self.cfg.SEED
         self.cfg.SEED += 1
@@ -642,9 +642,9 @@ class Environment:
                         DDRQN_ACTIONS.append((start, stop))
             for ddrqnI in range(numDdrqnAgents):
                 bestConfig = {
-                    "lr": 4.42e-5,   # log-uniform
-                    "gamma": 0.9281,                        # uniform
-                    "epsilon": 0.8175,
+                    "lr": 1.33e-5,   # log-uniform
+                    "gamma": 0.9737,                        # uniform
+                    "epsilon": 0.855,
                     "batch_size": 32            
                 }
                 
@@ -700,9 +700,9 @@ class Environment:
             )
             cognitiveAgents.append(evoPpoAgent)
 
-        # Ablated EvoPPO Agent Initialization
-        for evoPpoAgentI in range(self.cfg.AGENTS['ablated_evo_ppo']):
-            base_genome = {
+        # MetaPPO Agent Initialization
+        for metaPpoAgentI in range(self.cfg.AGENTS['meta_ppo']):
+            base_hyperparameters = {
                 "lr": 2.82e-4,
                 "gamma": 0.975,
                 "lam": 0.95,
@@ -710,24 +710,36 @@ class Environment:
                 "entropy_coef_tx": 0.005,
                 "entropy_coef_obs": 0.005
             }
-            startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            ablatedEvoPpoAgent = AblatedEvoPPOAgent(
+
+            startIndex = (
+                torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item()
+                if self.cfg.RANDOM_START_INDICES
+                else 0
+            )
+
+            metaPpoAgent = MetaPPOAgent(
+                base_hyperparameters=base_hyperparameters,
+                seed=metaPpoSeed + metaPpoAgentI,
+                device=self.cfg.DEVICE,
                 fftSize=self.cfg.FFT_SIZE,
+                bptt_chunk=16,
                 observationSize=self.cfg.OBSERVATION_BIN_SIZE,
-                cpiLen=self.cfg.CPI_LEN, 
+                cpiLen=self.cfg.CPI_LEN,
                 iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
                 observationCenterCount=self.cfg.OBSERVATION_CENTER_COUNT,
-                device=self.cfg.DEVICE,
-                genome=base_genome,
-                seed=ablatedEvoPpoSeed + evoPpoAgentI, #42075 is good for random genomes and weights?
-                startIndex=startIndex, 
-                binSize=self.cfg.BIN_SIZE, 
+                startIndex=startIndex,
+                binSize=self.cfg.BIN_SIZE,
                 horizon=1024,
-                startingFrequency=startingFrequency, 
+                startingFrequency=startingFrequency,
                 pulsesPerAction=self.cfg.PULSES_PER_ACTION,
-                fullObservation=(not self.cfg.LIMIT_OBSERVATION)
+                fullObservation=(not self.cfg.LIMIT_OBSERVATION),
+                num_epochs=10,
+                batch_size=64,
+                meta_interval_updates=2,
+                meta_batch_size=8
             )
-            cognitiveAgents.append(ablatedEvoPpoAgent)
+
+            cognitiveAgents.append(metaPpoAgent)
 
         for _ in range(self.cfg.AGENTS['mappo']):
             bestConfig = {
@@ -741,7 +753,6 @@ class Environment:
             }
 
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
-            
             
             mappoCoordinator = MAPPOCoordinator(
                 num_agents=self.cfg.MAPPO["agent_count"],
@@ -759,26 +770,6 @@ class Environment:
                 value_coef=0.5,
                 max_grad_norm=0.5,
                 seed=mappoSeed
-
-                # observationSize=self.cfg.OBSERVATION_BIN_SIZE, 
-                # spectrum_dim=26,
-                # action_dim = (
-                #     2 + self.cfg.OBSERVATION_CENTER_COUNT if self.cfg.LIMIT_OBSERVATION
-                #     else 2
-                # ),
-                # num_heads=3,
-                # num_snapshots=self.cfg.ITERATIONS_PER_PULSE,
-                # fullObservation=(not self.cfg.LIMIT_OBSERVATION),
-                # device=self.cfg.DEVICE,
-                # clip=bestConfig.get("clip"),
-                # entropy_coef=bestConfig.get("entropy_coef"), 
-                # batch_size=bestConfig.get("batch_size"), 
-                # bptt_chunk=bestConfig.get("bptt_chunk"),
-                # rollout_length=1024, 
-                # epochs=10, 
-                # hidden_dim=64,
-                # max_grad_norm=0.5,
-                # seed=mappoSeed
             )
             startIndex = torch.randint(0, self.cfg.ITERATIONS_PER_PULSE, (1,)).item() if self.cfg.RANDOM_START_INDICES else 0
             for ppoAgentI in range(self.cfg.MAPPO["agent_count"]):
@@ -816,7 +807,7 @@ class Environment:
                 
 
         if self.cfg.LOAD_CHECKPOINTS:
-            load_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR, self.cfg.DEVICE)
+            load_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR, self.cfg.DEVICE, self.cfg.SAVE_LOAD_OUTER_POLICY_ONLY)
 
 
         return cognitiveAgents
@@ -1833,7 +1824,7 @@ class Environment:
             self.save_plot(self.cfg.EXPERIMENT_NAME + "_range_doppler_" + agent.__class__.__name__ + str(agentI) + ".png")
 
         if self.cfg.AUTO_SAVE_LATEST:
-            save_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR)
+            save_agents(cognitiveAgents, self.cfg.CHECKPOINT_DIR, self.cfg.SAVE_LOAD_OUTER_POLICY_ONLY)
 
         # Print Cumulative Rewards
         cumulativeRewardString = "Cumulative Evaluation Reward:"
@@ -2229,7 +2220,7 @@ class Environment:
                 datasetActionCounts,
                 trainLength=trainLength
             )
-            ax.set_xlabel("Time Step (1=52,428.8 usec = 1 CPI)")
+            ax.set_xlabel("Time Step (1 = 204.8 usec = 1 PRI)")
             ax.set_ylabel("Mean Reward")
             ax.set_title("Mean Reward Over Time")
             ax.legend()
@@ -2272,7 +2263,7 @@ class Environment:
                 datasetActionCounts,
                 trainLength=trainLength
             )
-            ax.set_xlabel("Time Step (1 = 52,428.8 usec)")
+            ax.set_xlabel("Time Step (1 = 204.8 usec = 1 PRI)")
             ax.set_ylabel("Mean Bandwidth (MHz)")
             ax.set_title("Mean Bandwidth Over Time")
             ax.legend()
@@ -2311,7 +2302,7 @@ class Environment:
                 datasetActionCounts,
                 trainLength=trainLength
             )
-            ax.set_xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
+            ax.set_xlabel("Time Step (1 = 204.8 usec = 1 PRI)")
             ax.set_ylabel("Mean Collision Bandwidth (MHz)")
             ax.set_title("Mean Collision Bandwidth Over Time")
             ax.legend()
@@ -2353,7 +2344,7 @@ class Environment:
                 datasetActionCounts,
                 trainLength=trainLength
             )
-            ax.set_xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
+            ax.set_xlabel("Time Step (1 = 204.8 usec = 1 PRI)")
             ax.set_ylabel("Mean |Δ Bandwidth| (MHz)")
             ax.set_title("Average Bandwidth Change Over Time")
             ax.legend()
@@ -2394,7 +2385,7 @@ class Environment:
                 datasetActionCounts,
                 trainLength=trainLength
             )
-            ax.set_xlabel("Time Step (1 = 52,428.8 usec = 1 CPI)")
+            ax.set_xlabel("Time Step (1 = 204.8 usec = 1 PRI)")
             ax.set_ylabel("Mean |Δ Center Frequency| (MHz)")
             ax.set_title("Average Center Frequency Change Over Time")
             ax.legend()
@@ -2581,37 +2572,6 @@ class Environment:
                 "config": config
             })
 
-        # Ablated EvoPPO Agent Initialization
-        numAblatedEvoPPOAgents = 0
-        ablatedEvoPPOTrials = []
-        evoPpoRNG = np.random.default_rng(evoPpoSeed)
-        for evoPpoAgentI in range(numAblatedEvoPPOAgents):
-            config = {
-                "lr": 10 ** evoPpoRNG.uniform(-5, -3),
-                "gamma": evoPpoRNG.uniform(0.9, 0.999),                        # uniform
-                "exploration_center": evoPpoRNG.uniform(0.01, 0.9),
-                "exploration_bw": evoPpoRNG.uniform(0.02, 0.15),
-                "exploration_obs": evoPpoRNG.uniform(0.05, 0.3),
-                "entropy_coef_tx": 10 ** evoPpoRNG.uniform(-4, -2),
-                "entropy_coef_obs": 10 ** evoPpoRNG.uniform(-4, -2)
-            }
-            agent = AblatedEvoPPOAgent(
-                fftSize=self.cfg.FFT_SIZE,
-                observationSize=self.cfg.OBSERVATION_BIN_SIZE,
-                cpiLen=self.cfg.CPI_LEN, 
-                iterationsPerPulse=self.cfg.ITERATIONS_PER_PULSE,
-                device=self.cfg.DEVICE,
-                genome=config,
-                seed=evoPpoSeed + evoPpoAgentI, #42075 is good for random genomes and weights?
-                binSize=self.cfg.BIN_SIZE, 
-                startingFrequency=startingFrequency
-            )
-            cognitiveAgents.append(agent)
-            ablatedEvoPPOTrials.append({
-                "agent": agent,
-                "config": config
-            })
-    
         binOwnership = np.zeros(self.cfg.FFT_SIZE, dtype=np.int16) # 0=unowned, 1=staticOwner, 2+=cogUser
 
         CHECKPOINTS = [
@@ -2655,27 +2615,10 @@ class Environment:
                     trial
                     for _, trial in scores[:keep]
                 ]
-
-                scores = []
-                for trial in ablatedEvoPPOTrials:
-                    reward = np.mean(
-                        trial["agent"].allRewards[-12500:]
-                    )
-                    scores.append((reward, trial))
-                scores.sort(
-                    key=lambda x: x[0],
-                    reverse=True
-                )
-                keep = len(scores) // 3
-                ablatedEvoPPOTrials = [
-                    trial
-                    for _, trial in scores[:keep]
-                ]
                 
                 activeAgents = (
                     [trial["agent"] for trial in ppoTrials]
                     + [trial["agent"] for trial in ddrqnTrials]
-                    + [trial["agent"] for trial in ablatedEvoPPOTrials]
                 )
 
                 activeAgentIDs = {id(agent) for agent in activeAgents}
@@ -2810,34 +2753,4 @@ class Environment:
                 f"{cfg['gamma']:.4f} | "
                 f"{cfg['epsilon']:.4f} | "
                 f"{cfg['batch_size']:.5f}"
-            )
-
-        scores = []
-
-        for trial in ablatedEvoPPOTrials:
-            agent = trial["agent"]
-            reward = np.mean(agent.allRewards)
-            scores.append((reward, trial))
-
-        scores.sort(key=lambda x: x[0], reverse=True)
-
-        print("\n==============================")
-        print("Top 5 Ablated Evo-PPO Hyperparameter Trials")
-        print("==============================")
-
-        print("\nRank | Reward | Learning Rate | Gamma | Exploration Center | Exploration BW | Exploration Obs | entropy Tx | Entropy Obs")
-        print("-" * 80)
-
-        for rank, (reward, trial) in enumerate(scores, start=1):
-            cfg = trial["config"]
-            print(
-                f"{rank:4d} | "
-                f"{reward:7.3f} | "
-                f"{cfg['lr']:.2e} | "
-                f"{cfg['gamma']:.4f} | "
-                f"{cfg['exploration_center']:.4f} | "
-                f"{cfg['exploration_bw']:.5f} | "
-                f"{cfg['exploration_obs']:.5f} | "
-                f"{cfg['entropy_coef_tx']:.5f} | "
-                f"{cfg['entropy_coef_obs']:.5f}"
             )

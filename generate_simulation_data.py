@@ -6,11 +6,11 @@ from Agents.Control.StaticAgent import StaticAgent, StaticType
 
 # USER CONFIGURATION
 FFT_SIZE = 1024
-NUM_ITERATIONS = 1_000_000
-SEED = 42070
+NUM_ITERATIONS = 10_000_000
+SEED = 42069
 
 OUTPUT_DIR = "./Data/SimulationData"
-OUTPUT_FILE = "simData_empty_1MIterations.npz"
+OUTPUT_FILE = "simData_3_4_5_0_10MIterations.npz"
 
 # Frequency range represented by the 1024 bins (MHz).
 STARTING_FREQUENCY = 2400.0
@@ -20,9 +20,9 @@ BIN_SIZE = TOTAL_BANDWIDTH / FFT_SIZE
 
 AGENTS = {
     "static": {
-        "fat": 0,
-        "skinny": 0,
-        "pulsed": 0,
+        "fat": 3,
+        "skinny": 4,
+        "pulsed": 5,
         "rectangular": 0
     }
 }
@@ -42,10 +42,7 @@ def initializeStaticAgents():
 
         return staticAgents
 
-# ============================================================
 # SIMULATION GENERATION
-# ============================================================
-
 def generate_simulation_data():
 
     random.seed(SEED)

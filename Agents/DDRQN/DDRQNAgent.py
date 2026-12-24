@@ -457,7 +457,9 @@ class DDRQNAgent(CognitiveAgent):
         self.isTransmitting = False
         self.episode_active = False
 
-    def save(self, path):
+    def save(self, path, save_outer_policy_only=False):
+        if save_outer_policy_only:
+            return
 
         checkpoint = {
             "policy_state_dict": self.policy.state_dict(),
@@ -477,7 +479,9 @@ class DDRQNAgent(CognitiveAgent):
         torch.save(checkpoint, path)
 
 
-    def load(self, path, map_location=None):
+    def load(self, path, map_location=None, load_outer_policy_only=False):
+        if load_outer_policy_only:
+            return
 
         checkpoint = torch.load(
             path,
