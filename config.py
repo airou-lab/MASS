@@ -8,7 +8,7 @@ DEVICE = "cpu" # "cuda" if torch.cuda.is_available() else "cpu"
 SEED = 42069
 
 CHECKPOINT_DIR = "Agents/Checkpoints"
-LOAD_CHECKPOINTS = True
+LOAD_CHECKPOINTS = False
 
 AUTO_SAVE_LATEST = False
 SAVE_LOAD_OUTER_POLICY_ONLY = True
@@ -20,8 +20,8 @@ DATA_CHOICE = "245"
 # DATA_CHOICE = "264"
 # DATA_CHOICE = "u264"
 # DATA
-DATA_CHOICES = ["sim_empty_10M", "sim_1_2_3_10M", "sim_3_4_5_10M"]
-DATA_CHOICES = ["sim_500k"]#, "sim_1M", "245", "u245", "264", "u264"]
+DATA_CHOICES = ["sim_empty_10M", "sim_1_2_3_10M", "sim_3_4_5_10M"] #Long Training
+DATA_CHOICES = ["sim_500k", "sim_1M", "245", "u245", "264", "u264"]
 
 USE_RELATIVE_FREQUENCY_ACTIONS = True
 
